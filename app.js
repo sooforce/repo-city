@@ -1,14 +1,10 @@
-import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { buildTree, layoutCity, languageStats, demoEntries, formatBytes, CATEGORIES, PLATE_H } from './layout.js';
+import { buildTree, layoutCity, languageStats, demoEntries, formatBytes, CATEGORIES, KINDS, PLATE_H } from './layout.js';
+import { CityView, webglOK } from './city.js';
+import { store, UserError, rate, hasToken, loadRepo, loadHistory, historyDepth, loadSnapshots, snapshotCount, loadFile, treeEntries } from './github.js';
+import { findImports } from './deps.js';
 
-// ---------------------------------------------------------------- helpers
+// ================================================================ helpers
 const $ = (id) => document.getElementById(id);
-const store = {
-  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
-  set(k, v) { try { localStorage.setItem(k, v); } catch { /* storage unavailable */ } },
-  del(k) { try { localStorage.removeItem(k); } catch { /* storage unavailable */ } },
-};
 // Safe element builder: text always goes in via textContent, never as HTML.
 function el(tag, attrs = {}, ...kids) {
   const n = document.createElement(tag);
@@ -30,292 +26,70 @@ function icon(name) {
   return s;
 }
 let toastTimer;
-function toast(msg) {
+function toast(msg, ms = 3200) {
   const t = $('toast');
   t.textContent = msg; t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, 3200);
+  toastTimer = setTimeout(() => { t.hidden = true; }, ms);
+}
+function progress(text) {
+  const p = $('progress');
+  p.hidden = !text;
+  if (text) $('progress-text').textContent = text;
 }
 const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? '' : 's'}`;
 const encPath = (p) => p.split('/').map(encodeURIComponent).join('/');
+const fmtDate = (t) => new Date(t).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
+const fmtMonth = (t) => new Date(t).toLocaleDateString([], { year: 'numeric', month: 'short' });
+function ago(t) {
+  const m = Math.round((Date.now() - t) / 60000);
+  if (m < 1) return 'just now';
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h} h ago`;
+  return fmtDate(t);
+}
+function mix(a, b, k) {
+  const pa = [1, 3, 5].map((i) => parseInt(a.slice(i, i + 2), 16));
+  const pb = [1, 3, 5].map((i) => parseInt(b.slice(i, i + 2), 16));
+  return '#' + pa.map((v, i) => Math.round(v + (pb[i] - v) * k).toString(16).padStart(2, '0')).join('');
+}
+function ramp(stops, t) {
+  t = Math.min(1, Math.max(0, t));
+  const s = t * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(s));
+  return mix(stops[i], stops[i + 1], s - i);
+}
 
-// ---------------------------------------------------------------- theme
-const THEMES = {
-  dark: { bg: '#0B0C0E', plateLo: '#17191E', plateHi: '#2E3139', outline: '#FFFFFF', sky: '#FFFFFF', ground: '#8A8D94' },
-  light: { bg: '#F7F7F8', plateLo: '#E6E7EA', plateHi: '#CDD0D6', outline: '#111214', sky: '#FFFFFF', ground: '#9A9DA4' },
-};
+// ================================================================ theme
 const currentTheme = () => (document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark');
 const views = new Set();
 function setTheme(t, persist) {
   document.documentElement.setAttribute('data-theme', t);
   if (persist) store.set('rc-theme', t);
   views.forEach((v) => v.applyTheme(t));
+  if (state.data) applyColors();
 }
 window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', (e) => {
   if (!store.get('rc-theme')) setTheme(e.matches ? 'light' : 'dark', false);
 });
 document.querySelectorAll('.theme-toggle').forEach((b) =>
   b.addEventListener('click', () => setTheme(currentTheme() === 'dark' ? 'light' : 'dark', true)));
-
-// ---------------------------------------------------------------- 3D city view
-class CityView {
-  constructor(container, opts = {}) {
-    this.container = container;
-    this.opts = opts;
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: !!opts.exportable });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    const cv = this.renderer.domElement;
-    cv.setAttribute('role', 'img');
-    cv.setAttribute('aria-label', opts.label || 'Repository drawn as a 3D city');
-    container.append(cv);
-
-    this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(38, 1, 0.1, 5000);
-    this.controls = new OrbitControls(this.camera, cv);
-    this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.08;
-    this.controls.maxPolarAngle = Math.PI * 0.46;
-    this.controls.screenSpacePanning = false;
-    if (opts.autoRotate) { this.controls.autoRotate = true; this.controls.autoRotateSpeed = 0.5; }
-    if (opts.noZoom) { this.controls.enableZoom = false; this.controls.enablePan = false; }
-
-    // Light set so top faces read brightest, then the right face, then the left: crisp "clean blocks".
-    // three.js lights are physically based, so intensities are scaled by PI.
-    this.hemi = new THREE.HemisphereLight('#ffffff', '#8A8D94', 0.55 * Math.PI);
-    this.sun = new THREE.DirectionalLight('#ffffff', 0.55 * Math.PI);
-    this.sun.position.set(0.3, 0.45, 0.05);
-    this.scene.add(this.hemi, this.sun);
-
-    this.box = new THREE.BoxGeometry(1, 1, 1);
-    this.box.translate(0.5, 0.5, 0.5); // origin at the min corner
-    this.outline = new THREE.LineSegments(new THREE.EdgesGeometry(this.box), new THREE.LineBasicMaterial({ color: '#ffffff' }));
-    this.outline.visible = false;
-    this.scene.add(this.outline);
-
-    this.raycaster = new THREE.Raycaster();
-    this.tmpColor = new THREE.Color();
-    this.hovered = -1;
-    this.anim = null;
-    this.running = true;
-    this.ro = new ResizeObserver(() => this.resize());
-    this.ro.observe(container);
-    this.applyTheme(currentTheme());
-    this.resize();
-    this.loop = this.loop.bind(this);
-    requestAnimationFrame(this.loop);
-    views.add(this);
-  }
-
-  applyTheme(t) {
-    const th = THEMES[t];
-    this.theme = th;
-    this.scene.background = new THREE.Color(th.bg);
-    this.hemi.color.set(th.sky);
-    this.hemi.groundColor.set(th.ground);
-    this.outline.material.color.set(th.outline);
-    if (this.plates) this.paintPlates();
-  }
-
-  setCity(layout) {
-    this.clearCity();
-    this.layout = layout;
-    const B = layout.buildings, P = layout.plates;
-    const m = new THREE.Matrix4();
-
-    this.buildings = new THREE.InstancedMesh(this.box, new THREE.MeshLambertMaterial(), B.length);
-    this.baseColors = B.map((b) => new THREE.Color(CATEGORIES[b.file.cat].color));
-    B.forEach((b, i) => {
-      m.makeScale(b.w, b.h, b.w); m.setPosition(b.x, b.y, b.z);
-      this.buildings.setMatrixAt(i, m);
-      this.buildings.setColorAt(i, this.baseColors[i]);
-    });
-    this.buildings.instanceMatrix.needsUpdate = true;
-    this.buildings.computeBoundingSphere();
-
-    this.plates = new THREE.InstancedMesh(this.box, new THREE.MeshLambertMaterial(), P.length);
-    P.forEach((p, i) => {
-      m.makeScale(p.w, PLATE_H, p.d); m.setPosition(p.x, p.y, p.z);
-      this.plates.setMatrixAt(i, m);
-    });
-    this.plates.instanceMatrix.needsUpdate = true;
-    this.paintPlates();
-    this.plates.computeBoundingSphere();
-
-    this.scene.add(this.plates, this.buildings);
-    this.fit(true);
-  }
-
-  paintPlates() {
-    const lo = new THREE.Color(this.theme.plateLo), hi = new THREE.Color(this.theme.plateHi);
-    this.layout.plates.forEach((p, i) => {
-      this.plates.setColorAt(i, this.tmpColor.copy(lo).lerp(hi, Math.min(p.dir.depth / 5, 1)));
-    });
-    this.plates.instanceColor.needsUpdate = true;
-  }
-
-  clearCity() {
-    for (const k of ['buildings', 'plates']) {
-      if (this[k]) { this.scene.remove(this[k]); this[k].material.dispose(); this[k].dispose(); this[k] = null; }
-    }
-    this.hovered = -1;
-    this.outline.visible = false;
-  }
-
-  fit(instant) {
-    const S = this.layout.size;
-    const center = new THREE.Vector3(S / 2, 0, S / 2);
-    const radius = (Math.SQRT2 * S) / 2 + this.layout.maxH * 0.35;
-    const dist = (radius / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2))) * (this.opts.tight ? 0.62 : 0.78);
-    const dir = new THREE.Vector3(1, 0.95, 1.15).normalize();
-    this.home = { target: center, pos: center.clone().addScaledVector(dir, dist) };
-    this.camera.near = Math.max(0.05, dist / 2000);
-    this.camera.far = dist * 12;
-    this.camera.updateProjectionMatrix();
-    this.controls.maxDistance = dist * 2.5;
-    this.controls.minDistance = Math.min(2, dist / 10);
-    if (instant) {
-      this.camera.position.copy(this.home.pos);
-      this.controls.target.copy(this.home.target);
-      this.controls.update();
-    } else this.flyTo(this.home.target, this.home.pos);
-  }
-
-  flyTo(target, pos, dur = 700) {
-    this.anim = {
-      t0: performance.now(), dur,
-      fromT: this.controls.target.clone(), toT: target.clone(),
-      fromP: this.camera.position.clone(), toP: pos.clone(),
-    };
-  }
-
-  focusBox(x, y, z, w, h, d) {
-    const target = new THREE.Vector3(x + w / 2, y + h / 2, z + d / 2);
-    const dir = this.camera.position.clone().sub(this.controls.target).normalize();
-    const dist = Math.max(h * 2.2, Math.max(w, d) * 3, this.layout.size * 0.45, 8);
-    this.flyTo(target, target.clone().addScaledVector(dir, dist));
-  }
-
-  zoom(f) {
-    const off = this.camera.position.clone().sub(this.controls.target).multiplyScalar(f);
-    const len = THREE.MathUtils.clamp(off.length(), this.controls.minDistance, this.controls.maxDistance);
-    off.setLength(len);
-    this.flyTo(this.controls.target, this.controls.target.clone().add(off), 300);
-  }
-
-  showOutline(x, y, z, w, h, d) {
-    const e = 0.03;
-    this.outline.position.set(x - e, y - e, z - e);
-    this.outline.scale.set(w + 2 * e, h + 2 * e, d + 2 * e);
-    this.outline.visible = true;
-  }
-  hideOutline() { this.outline.visible = false; }
-
-  setHover(i) {
-    if (i === this.hovered || !this.buildings) return;
-    if (this.hovered >= 0) this.buildings.setColorAt(this.hovered, this.baseColors[this.hovered]);
-    this.hovered = i;
-    if (i >= 0) this.buildings.setColorAt(i, this.tmpColor.copy(this.baseColors[i]).lerp(new THREE.Color('#ffffff'), 0.35));
-    this.buildings.instanceColor.needsUpdate = true;
-  }
-
-  pick(clientX, clientY) {
-    if (!this.buildings) return null;
-    const r = this.renderer.domElement.getBoundingClientRect();
-    const ndc = new THREE.Vector2(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
-    this.raycaster.setFromCamera(ndc, this.camera);
-    const hits = this.raycaster.intersectObjects([this.buildings, this.plates], false);
-    if (!hits.length) return null;
-    const h = hits[0];
-    return h.object === this.buildings ? { kind: 'file', index: h.instanceId } : { kind: 'dir', index: h.instanceId };
-  }
-
-  resize() {
-    const w = this.container.clientWidth, h = this.container.clientHeight;
-    if (!w || !h) return;
-    this.renderer.setSize(w, h, false);
-    this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
-  }
-
-  loop(now) {
-    if (!this.running) return;
-    requestAnimationFrame(this.loop);
-    if (this.anim) {
-      const a = this.anim;
-      const k = Math.min(1, (now - a.t0) / a.dur);
-      const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
-      this.controls.target.lerpVectors(a.fromT, a.toT, e);
-      this.camera.position.lerpVectors(a.fromP, a.toP, e);
-      if (k >= 1) this.anim = null;
-    }
-    this.controls.update();
-    this.renderer.render(this.scene, this.camera);
-  }
-
-  exportPNG(caption, filename) {
-    this.renderer.render(this.scene, this.camera);
-    const src = this.renderer.domElement;
-    const c = document.createElement('canvas');
-    c.width = src.width; c.height = src.height;
-    const g = c.getContext('2d');
-    g.drawImage(src, 0, 0);
-    const s = Math.max(1, src.width / 1400);
-    g.font = `500 ${Math.round(13 * s)}px "JetBrains Mono", monospace`;
-    g.fillStyle = currentTheme() === 'dark' ? 'rgba(237,238,240,.75)' : 'rgba(17,18,20,.7)';
-    g.textBaseline = 'bottom';
-    g.fillText(caption, Math.round(20 * s), c.height - Math.round(18 * s));
-    c.toBlob((blob) => {
-      if (!blob) { toast('Could not create the image.'); return; }
-      const a = el('a', { href: URL.createObjectURL(blob), download: filename });
-      document.body.append(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    }, 'image/png');
-  }
-
-  dispose() {
-    this.running = false;
-    this.ro.disconnect();
-    this.clearCity();
-    this.controls.dispose();
-    this.box.dispose();
-    this.outline.geometry.dispose();
-    this.outline.material.dispose();
-    this.renderer.dispose();
-    this.renderer.domElement.remove();
-    views.delete(this);
-  }
+function makeView(container, opts) {
+  const v = new CityView(container, { ...opts, theme: currentTheme() });
+  views.add(v);
+  return v;
 }
+function dropView(v) { if (v) { v.dispose(); views.delete(v); } }
 
-function webglOK() {
-  try { const c = document.createElement('canvas'); return !!(c.getContext('webgl2') || c.getContext('webgl')); } catch { return false; }
-}
+// ================================================================ state
+const state = {
+  view: null, demo: null, data: null, selected: null, loadId: 0, parsed: null,
+  colorMode: 'lang', hidden: new Set(), night: store.get('rc-night') === '1',
+  history: null, historyBusy: false, deps: null, depsId: 0, tl: null, flying: false,
+};
 
-// ---------------------------------------------------------------- GitHub
-class UserError extends Error {
-  constructor(title, msg) { super(msg); this.title = title; }
-}
-async function gh(path) {
-  const headers = { Accept: 'application/vnd.github+json' };
-  const token = store.get('rc-token');
-  if (token) headers.Authorization = 'Bearer ' + token;
-  let res;
-  try { res = await fetch('https://api.github.com' + path, { headers }); }
-  catch { throw new UserError('Could not reach GitHub', 'Check your connection and try again.'); }
-  if (res.ok) return res.json();
-  const remaining = res.headers.get('x-ratelimit-remaining');
-  if ((res.status === 403 || res.status === 429) && remaining === '0') {
-    const reset = Number(res.headers.get('x-ratelimit-reset')) * 1000;
-    const when = reset ? ` It resets at ${new Date(reset).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` : '';
-    throw new UserError('GitHub rate limit reached', `Without a token GitHub allows 60 requests an hour.${when} Add a token to keep exploring.`);
-  }
-  if (res.status === 401) throw new UserError('Token not accepted', 'GitHub rejected the saved token. Replace or remove it.');
-  if (res.status === 404) throw new UserError('Repository not found', token
-    ? 'Check the name and branch. If it is private, make sure your token can read it.'
-    : 'Check the name. If the repository is private, add a GitHub token.');
-  throw new UserError('GitHub returned an error', `Status ${res.status}. Please try again in a moment.`);
-}
-
-export function parseRepo(input) {
+// ================================================================ routing
+function parseRepo(input) {
   let s = String(input || '').trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/^github\.com\//i, '');
   s = s.replace(/[?#].*$/, '');
   const parts = s.split('/').filter(Boolean);
@@ -325,10 +99,6 @@ export function parseRepo(input) {
   const ref = parts[2] === 'tree' && parts.length > 3 ? parts.slice(3).join('/') : null;
   return { owner, repo, ref };
 }
-
-// ---------------------------------------------------------------- state + routing
-const state = { view: null, demo: null, data: null, selected: null, loadId: 0 };
-
 function route() {
   const p = new URLSearchParams(location.search);
   const parsed = p.get('repo') ? parseRepo(p.get('repo')) : null;
@@ -346,33 +116,36 @@ function navigate(parsed) {
 window.addEventListener('popstate', route);
 
 function showLanding() {
+  stopModes();
   $('app').hidden = true;
   $('landing').hidden = false;
   document.title = 'Repo City — see any codebase as a city';
-  if (state.view) { state.view.dispose(); state.view = null; }
+  dropView(state.view); state.view = null;
   state.data = null;
   if (!state.demo && webglOK()) {
-    state.demo = new CityView($('demo'), { autoRotate: true, noZoom: true, tight: true, label: 'Demo repository drawn as a 3D city' });
+    state.demo = makeView($('demo'), { autoRotate: true, noZoom: true, tight: true, label: 'Demo repository drawn as a 3D city' });
     const root = buildTree(demoEntries());
-    state.demo.setCity(layoutCity(root));
-    const legend = $('demo-legend');
-    legend.replaceChildren(...languageStats(root).map((s) => el('span', {}, el('i', { class: 'swatch', style: `background:${s.color}` }), s.name)));
+    const layout = layoutCity(root);
+    state.demo.setCity(layout);
+    state.demo.setColors(layout.buildings.map((b) => CATEGORIES[b.file.cat].color));
+    $('demo-legend').replaceChildren(...languageStats(root).map((s) => el('span', {}, el('i', { class: 'swatch', style: `background:${s.color}` }), s.name)));
   }
 }
 
 function showApp(parsed) {
   $('landing').hidden = true;
   $('app').hidden = false;
-  if (state.demo) { state.demo.dispose(); state.demo = null; }
+  dropView(state.demo); state.demo = null;
   if (!webglOK()) { showError(new UserError('3D is not available', 'This browser or device has WebGL turned off, so the city cannot be drawn.')); return; }
   if (!state.view) {
-    state.view = new CityView($('city'), { exportable: true });
+    state.view = makeView($('city'), { exportable: true });
+    state.view.setNight(state.night);
     bindStage();
   }
   load(parsed);
 }
 
-// ---------------------------------------------------------------- loading a repo
+// ================================================================ loading a repo
 function setLoading(text) {
   $('loading').hidden = !text;
   if (text) $('loading-text').textContent = text;
@@ -385,8 +158,10 @@ function showError(err) {
   if (!(err instanceof UserError)) console.error(err);
 }
 
-async function load(parsed) {
+async function load(parsed, force = false) {
   const id = ++state.loadId;
+  stopModes();
+  state.parsed = parsed;
   $('error').hidden = true;
   $('panel').replaceChildren();
   $('stats').replaceChildren();
@@ -395,57 +170,227 @@ async function load(parsed) {
   $('repo-ref').textContent = parsed.ref || '…';
   document.title = `${parsed.owner}/${parsed.repo} · Repo City`;
   state.view.clearCity();
-  state.selected = null;
+  state.selected = null; state.history = null; state.deps = null; state.data = null;
   closeResults();
   setLoading(`Reading ${parsed.owner}/${parsed.repo}…`);
   try {
-    const info = await gh(`/repos/${parsed.owner}/${parsed.repo}`);
-    if (id !== state.loadId) return;
-    const ref = parsed.ref || info.default_branch;
-    setLoading('Fetching the file list…');
-    const tree = await gh(`/repos/${info.owner.login}/${info.name}/git/trees/${encPath(ref)}?recursive=1`);
+    const r = await loadRepo(parsed.owner, parsed.repo, parsed.ref, force);
     if (id !== state.loadId) return;
     setLoading('Building the city…');
-    await new Promise((r) => setTimeout(r, 16));
-    const root = buildTree(tree.tree || []);
+    await new Promise((res) => setTimeout(res, 16));
+    const root = buildTree(treeEntries(r.tree));
     if (!root.count) throw new UserError('Nothing to draw', 'This repository has no files on that branch.');
     const layout = layoutCity(root);
     const files = layout.buildings.map((b) => b.file);
-    const indexOf = new Map(files.map((f, i) => [f, i]));
-    const plateOf = new Map(layout.plates.map((p, i) => [p.dir, i]));
-    state.data = { info, ref, owner: info.owner.login, repo: info.name, full: info.full_name, root, layout, files, indexOf, plateOf, langs: languageStats(root) };
+    const info = r.info;
+    state.data = {
+      info, ref: r.ref, sha: r.sha, owner: info.owner.login, repo: info.name, full: info.full_name, root, layout, files,
+      indexOf: new Map(files.map((f, i) => [f, i])), byPath: new Map(files.map((f, i) => [f.path, i])),
+      plateOf: new Map(layout.plates.map((p, i) => [p.dir, i])), dirByPath: new Map(layout.plates.map((p) => [p.dir.path, p.dir])),
+      fileSet: new Set(files.map((f) => f.path)), dirSet: new Set(layout.plates.map((p) => p.dir.path).filter(Boolean)),
+      langs: languageStats(root), cached: r.cached, cachedAt: r.cachedAt, tree: r.tree,
+    };
     $('repo-name').textContent = info.full_name;
     $('repo-name').href = info.html_url;
-    $('repo-ref').textContent = ref;
+    $('repo-ref').textContent = r.ref;
     document.title = `${info.full_name} · Repo City`;
     state.view.renderer.domElement.setAttribute('aria-label', `${info.full_name} drawn as a 3D city with ${plural(root.count, 'file')}`);
     state.view.setCity(layout);
+    if (state.colorMode === 'activity' || state.colorMode === 'age') setColorMode('lang');
+    applyColors();
+    applyFilters();
     renderStats();
-    renderSummary();
+    renderPanel();
     setLoading(null);
-    if (tree.truncated) toast('Very large repo: GitHub sent only part of the file list, so some files are missing.');
+    if (r.tree.truncated) toast('Very large repo: GitHub sent only part of the file list, so some files are missing.', 5000);
   } catch (err) {
     if (id === state.loadId) showError(err);
   }
 }
 
-// ---------------------------------------------------------------- panel
+// ================================================================ colours + filters
+const NEUTRAL = { dark: '#3A3D45', light: '#C4C7CD', night: '#2A2D36' };
+const HEAT = ['#3B6FE0', '#E3B341', '#F0533A'];
+const AGE = ['#2FB5A3', '#4F8CF7', '#7C5BD6'];
+const neutral = () => NEUTRAL[state.night ? 'night' : currentTheme()];
+
+function fileColor(f, mode = state.colorMode) {
+  if (mode === 'kind') return KINDS[f.kind].color;
+  if (mode === 'activity' || mode === 'age') {
+    const h = state.history && state.history.per.get(f.path);
+    if (!h) return neutral();
+    if (mode === 'activity') return ramp(HEAT, Math.sqrt(h.edits / state.history.maxEdits));
+    const span = state.history.newest - state.history.oldest || 1;
+    return ramp(AGE, (state.history.newest - h.last) / span);
+  }
+  return CATEGORIES[f.cat].color;
+}
+function applyColors() {
+  if (!state.data || state.tl) return;
+  state.view.setColors(state.data.files.map((f) => fileColor(f)));
+}
+function setColorMode(m) {
+  state.colorMode = m;
+  $('color-mode').value = m;
+}
+function isHidden(f) { return state.hidden.has(KINDS[f.kind].id); }
+function applyFilters() {
+  if (!state.data || state.tl) return;
+  const vis = state.hidden.size ? Uint8Array.from(state.data.files, (f) => (isHidden(f) ? 0 : 1)) : null;
+  state.view.setVisibility(vis);
+  const n = state.hidden.size;
+  $('filter-count').hidden = !n;
+  $('filter-count').textContent = n;
+  if (state.selected && state.selected.kind === 'file' && isHidden(state.data.files[state.selected.index])) clearSelection();
+  if (state.deps) drawArcs();
+}
+
+$('color-mode').addEventListener('change', async (e) => {
+  const m = e.target.value;
+  const prev = state.colorMode;
+  if ((m === 'activity' || m === 'age') && !state.history) {
+    const ok = await ensureHistory();
+    if (!ok) { setColorMode(prev); return; }
+  }
+  setColorMode(m);
+  applyColors();
+  renderPanel();
+});
+
+const filterBtn = $('filter-btn'), filterPop = $('filter-pop');
+$('filter-list').replaceChildren(...KINDS.map((k) => el('label', { class: 'check' },
+  el('input', { type: 'checkbox', checked: true, 'data-kind': k.id, onchange: (e) => {
+    if (e.target.checked) state.hidden.delete(k.id); else state.hidden.add(k.id);
+    applyFilters();
+  } }),
+  el('i', { class: 'swatch', style: `background:${k.color}` }), k.name)));
+filterBtn.addEventListener('click', () => {
+  const open = filterPop.hidden;
+  filterPop.hidden = !open;
+  filterBtn.setAttribute('aria-expanded', String(open));
+});
+document.addEventListener('mousedown', (e) => {
+  if (!filterPop.hidden && !filterPop.contains(e.target) && !filterBtn.contains(e.target)) {
+    filterPop.hidden = true; filterBtn.setAttribute('aria-expanded', 'false');
+  }
+});
+$('filter-reset').addEventListener('click', () => {
+  state.hidden.clear();
+  filterPop.querySelectorAll('input[type=checkbox]').forEach((c) => { c.checked = true; });
+  applyFilters();
+});
+
+// ================================================================ history (hotspots + age)
+async function ensureHistory() {
+  if (state.history) return true;
+  if (state.historyBusy || !state.data) return false;
+  const d = state.data;
+  if (rate.remaining != null && rate.remaining < 8) {
+    toast(`Only ${rate.remaining} GitHub requests left this hour. Add a token to read history.`, 5000);
+    return false;
+  }
+  state.historyBusy = true;
+  renderPanel();
+  progress(`Reading recent commits…`);
+  try {
+    const h = await loadHistory(d.owner, d.repo, d.sha, (done, total) => progress(`Reading commit ${done} of ${total}`));
+    if (state.data !== d) return false;
+    state.history = h;
+    return true;
+  } catch (err) {
+    toast(err instanceof UserError ? `${err.title}. ${err.message}` : 'Could not read the history.', 6000);
+    if (!(err instanceof UserError)) console.error(err);
+    return false;
+  } finally {
+    state.historyBusy = false;
+    progress(null);
+    if (state.data === d) renderPanel();
+  }
+}
+
+// ================================================================ panel
 function stat(k, v, onClick) {
   return el('div', { class: 'stat' }, el('span', { class: 'k' }, k),
     onClick ? el('button', { type: 'button', class: 'v', onclick: onClick, title: v }, v) : el('span', { class: 'v', title: v }, v));
 }
-function langBars(list) {
-  return el('div', { class: 'section' }, el('div', { class: 'kicker' }, 'Languages by size'),
-    list.map((s) => el('div', { class: 'bar-row' },
-      el('div', { class: 'bar-head' }, el('span', {}, el('i', { class: 'swatch', style: `background:${s.color}` }), s.name), el('span', {}, s.pct < 1 ? '<1%' : Math.round(s.pct) + '%')),
-      el('div', { class: 'bar' }, el('i', { style: `width:${Math.max(s.pct, 1)}%;background:${s.color}` })))));
+const kicker = (text, ...extra) => el('div', { class: 'kicker' }, text, ...extra);
+const divider = () => el('div', { class: 'divider' });
+
+function colorKey() {
+  const d = state.data, m = state.colorMode;
+  if (m === 'lang') {
+    return el('div', { class: 'section' }, kicker('Languages by size'),
+      d.langs.map((s) => el('div', { class: 'bar-row' },
+        el('div', { class: 'bar-head' }, el('span', {}, el('i', { class: 'swatch', style: `background:${s.color}` }), s.name), el('span', {}, s.pct < 1 ? '<1%' : Math.round(s.pct) + '%')),
+        el('div', { class: 'bar' }, el('i', { style: `width:${Math.max(s.pct, 1)}%;background:${s.color}` })))));
+  }
+  if (m === 'kind') {
+    const counts = KINDS.map(() => 0);
+    d.files.forEach((f) => counts[f.kind]++);
+    return el('div', { class: 'section' }, kicker('File kinds'),
+      KINDS.map((k, i) => el('div', { class: 'key-row' }, el('span', {}, el('i', { class: 'swatch', style: `background:${k.color}` }), k.name), el('span', { class: 'mono muted' }, counts[i].toLocaleString()))));
+  }
+  const h = state.history;
+  if (!h) return null;
+  const grad = (stops) => el('div', { class: 'gradient', style: `background:linear-gradient(90deg,${stops.join(',')})` });
+  if (m === 'activity') {
+    return el('div', { class: 'section' }, kicker('Activity'), grad(HEAT),
+      el('div', { class: 'key-row' }, el('span', {}, '1 edit'), el('span', {}, plural(h.maxEdits, 'edit'))),
+      el('div', { class: 'key-row' }, el('span', {}, el('i', { class: 'swatch', style: `background:${neutral()}` }), 'Not edited recently')),
+      el('p', { class: 'hint' }, `Counts edits in the last ${plural(h.commits, 'commit')} (${fmtDate(h.oldest)} – ${fmtDate(h.newest)}).`));
+  }
+  return el('div', { class: 'section' }, kicker('Last change'), grad(AGE),
+    el('div', { class: 'key-row' }, el('span', {}, fmtDate(h.newest)), el('span', {}, fmtDate(h.oldest))),
+    el('div', { class: 'key-row' }, el('span', {}, el('i', { class: 'swatch', style: `background:${neutral()}` }), `Older than ${fmtDate(h.oldest)}`)),
+    el('p', { class: 'hint' }, `From the last ${plural(h.commits, 'commit')}.`));
 }
-const howTo = () => el('div', { class: 'section' }, el('div', { class: 'kicker' }, 'How to read it'),
-  el('p', { class: 'hint' }, 'Height = file size. Color = language. Each raised plate is a folder; deeper folders sit higher.'));
+
+function historySection() {
+  const h = state.history;
+  const left = rate.remaining != null ? ` ${plural(rate.remaining, 'GitHub request')} left this hour.` : '';
+  if (h) {
+    const hot = [...h.per.entries()].filter(([p]) => state.data.byPath.has(p)).sort((a, b) => b[1].edits - a[1].edits).slice(0, 5);
+    return el('div', { class: 'section' }, kicker('Hotspots'),
+      el('p', { class: 'hint' }, `Most edited files in the last ${plural(h.commits, 'commit')}:`),
+      hot.length ? el('ol', { class: 'hot-list' }, hot.map(([p, e]) => el('li', {},
+        el('button', { type: 'button', class: 'link', onclick: () => selectFile(state.data.byPath.get(p), true) }, p.split('/').pop()),
+        el('span', { class: 'mono muted' }, plural(e.edits, 'edit'))))) : el('p', { class: 'hint' }, 'None of them are in the current file list.'),
+      state.colorMode !== 'activity' ? el('button', { type: 'button', class: 'btn wide', onclick: () => { setColorMode('activity'); applyColors(); renderPanel(); } }, icon('flame'), 'Color by activity') : null);
+  }
+  return el('div', { class: 'section' }, kicker('History'),
+    el('p', { class: 'hint' }, `Read the last ${historyDepth()} commits to find hotspots and color buildings by activity or age. Uses up to ${historyDepth() + 2} GitHub requests the first time.${left}`),
+    el('button', { type: 'button', class: 'btn wide', disabled: state.historyBusy, onclick: async () => { if (await ensureHistory()) { setColorMode('activity'); applyColors(); renderPanel(); } } },
+      icon('flame'), state.historyBusy ? 'Reading…' : 'Find hotspots'),
+    !hasToken() ? el('button', { type: 'button', class: 'link small-link', onclick: openToken }, 'Add a token to read 120 commits') : null);
+}
+
+function badgeSection() {
+  const base = location.origin + location.pathname.replace(/index\.html$/, '');
+  const md = `[![View as a city](${base}badge.svg)](${base}?repo=${state.data.full})`;
+  return el('div', { class: 'section' }, kicker('README badge'),
+    el('img', { src: 'badge.svg', alt: 'View as a city badge', width: '150', height: '20', class: 'badge-img' }),
+    el('code', { class: 'snippet' }, md),
+    el('button', { type: 'button', class: 'btn wide', onclick: () => copy(md, 'Badge markdown copied') }, icon('copy'), 'Copy markdown'));
+}
+
+function cacheNote() {
+  const d = state.data;
+  return el('p', { class: 'hint cache-note' }, d.cached ? `Loaded from this browser's cache (${ago(d.cachedAt)}). ` : 'Loaded fresh from GitHub. ',
+    el('button', { type: 'button', class: 'link', onclick: () => load(state.parsed, true) }, 'Refresh'));
+}
 
 function renderStats() {
   const d = state.data;
   $('stats').replaceChildren(el('span', {}, plural(d.root.count, 'file')), el('span', {}, plural(d.root.folderCount, 'folder')), el('span', {}, formatBytes(d.root.size)));
+}
+
+function renderPanel() {
+  if (!state.data) return;
+  if (state.tl) return renderTimelapsePanel();
+  const s = state.selected;
+  if (s && s.kind === 'file') renderFile(state.data.files[s.index]);
+  else if (s && s.kind === 'dir') renderDir(s.dir);
+  else renderSummary();
 }
 
 function renderSummary() {
@@ -453,7 +398,7 @@ function renderSummary() {
   const meta = [`★ ${info.stargazers_count.toLocaleString()}`, info.language, info.license && info.license.spdx_id !== 'NOASSERTION' ? info.license.spdx_id : null].filter(Boolean).join(' · ');
   $('panel').replaceChildren(
     el('div', { class: 'section' },
-      el('div', { class: 'kicker' }, 'Repository'),
+      kicker('Repository'),
       el('h2', { class: 'title' }, info.full_name),
       info.description ? el('p', { class: 'desc' }, info.description) : null,
       el('div', { class: 'path' }, meta),
@@ -461,15 +406,37 @@ function renderSummary() {
         stat('Files', d.root.count.toLocaleString()), stat('Folders', d.root.folderCount.toLocaleString()),
         stat('Total size', formatBytes(d.root.size)),
         d.root.largest ? stat('Largest file', d.root.largest.name, () => selectFile(d.indexOf.get(d.root.largest), true)) : null),
-      el('p', { class: 'hint' }, 'Click a building to inspect a file, or a plate to inspect a folder.')),
-    el('div', { class: 'divider' }),
-    langBars(d.langs),
-    el('div', { class: 'divider' }),
-    howTo());
+      el('p', { class: 'hint' }, 'Click a building to inspect a file and see what it imports, or a plate to inspect a folder.')),
+    divider(), colorKey(),
+    divider(), historySection(),
+    divider(), badgeSection(),
+    divider(), cacheNote());
 }
 
 function closeBtn() {
   return el('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Back to repository overview', onclick: clearSelection }, icon('close'));
+}
+
+function depsSection(f) {
+  const dp = state.deps && state.deps.path === f.path ? state.deps : null;
+  const body = [];
+  if (!dp) body.push(el('p', { class: 'hint' }, canReadImports(f) ? 'Reading imports…' : 'Imports are shown for code, style and doc files under 512 KB.'));
+  else if (dp.error) body.push(el('p', { class: 'hint' }, dp.error));
+  else {
+    if (!dp.targets.length && !dp.external.length) body.push(el('p', { class: 'hint' }, 'No imports found.'));
+    if (dp.targets.length) {
+      body.push(el('p', { class: 'hint' }, `${plural(dp.targets.length, 'file')} in this repo, shown as arcs:`));
+      body.push(el('ul', { class: 'dep-list' }, dp.targets.map((t) => el('li', {}, el('button', { type: 'button', class: 'link', title: t.path, onclick: () => {
+        if (t.kind === 'file') selectFile(state.data.byPath.get(t.path), true);
+        else selectDir(state.data.dirByPath.get(t.path), true);
+      } }, icon(t.kind === 'file' ? 'file' : 'folder'), t.path)))));
+    }
+    if (dp.external.length) {
+      body.push(el('p', { class: 'hint' }, 'From outside the repo:'));
+      body.push(el('div', { class: 'chips' }, dp.external.map((x) => el('span', { class: 'mini-chip' }, x))));
+    }
+  }
+  return el('div', { class: 'section', id: 'deps-section' }, kicker('Imports'), body);
 }
 
 function renderFile(f) {
@@ -478,72 +445,315 @@ function renderFile(f) {
   const rank = n === 1 ? 'Only file here' : f.rank === 1 ? 'Largest in folder' : `#${f.rank} of ${n} here`;
   const depth = f.depth === 0 ? 'Repo root' : plural(f.depth, 'folder') + ' deep';
   const cat = CATEGORIES[f.cat];
+  const h = state.history && state.history.per.get(f.path);
   $('panel').replaceChildren(
     el('div', { class: 'section' },
-      el('div', { class: 'kicker' }, 'Selected file', closeBtn()),
+      kicker('Selected file', closeBtn()),
       el('div', {}, el('h2', { class: 'title' }, f.name), el('div', { class: 'path' }, f.path)),
       el('div', { class: 'grid2' },
         stat('Size', formatBytes(f.size)),
         el('div', { class: 'stat' }, el('span', { class: 'k' }, 'Language'),
           el('span', { class: 'v', style: 'display:flex;align-items:center;gap:6px' }, el('i', { class: 'swatch', style: `background:${cat.color}` }), cat.name)),
-        stat('Depth', depth), stat('Rank', rank)),
+        stat('Depth', depth), stat('Rank', rank),
+        state.history ? stat('Recent edits', h ? plural(h.edits, 'edit') : 'None') : null,
+        state.history ? stat('Last change', h ? fmtDate(h.last) : 'Before ' + fmtDate(state.history.oldest)) : null),
       el('a', { class: 'btn wide', href: `https://github.com/${d.owner}/${d.repo}/blob/${encPath(d.ref)}/${encPath(f.path)}`, target: '_blank', rel: 'noopener' }, icon('ext'), 'Open on GitHub'),
       f.dir.path ? el('button', { type: 'button', class: 'btn wide', onclick: () => selectDir(f.dir, true) }, icon('folder'), 'Show its folder') : null),
-    el('div', { class: 'divider' }),
-    langBars(d.langs));
+    divider(), depsSection(f),
+    divider(), colorKey());
 }
 
 function renderDir(dir) {
   const d = state.data;
-  const subs = dir.dirs.size;
   $('panel').replaceChildren(
     el('div', { class: 'section' },
-      el('div', { class: 'kicker' }, 'Selected folder', closeBtn()),
+      kicker('Selected folder', closeBtn()),
       el('div', {}, el('h2', { class: 'title' }, dir.name + '/'), el('div', { class: 'path' }, dir.path + '/')),
       el('div', { class: 'grid2' },
-        stat('Files', dir.count.toLocaleString()), stat('Subfolders', subs.toLocaleString()),
+        stat('Files', dir.count.toLocaleString()), stat('Subfolders', dir.dirs.size.toLocaleString()),
         stat('Size', formatBytes(dir.size)),
         dir.largest ? stat('Largest file', dir.largest.name, () => selectFile(d.indexOf.get(dir.largest), true)) : null),
       el('a', { class: 'btn wide', href: `https://github.com/${d.owner}/${d.repo}/tree/${encPath(d.ref)}/${encPath(dir.path)}`, target: '_blank', rel: 'noopener' }, icon('ext'), 'Open on GitHub'),
       dir.parent && dir.parent.path ? el('button', { type: 'button', class: 'btn wide', onclick: () => selectDir(dir.parent, true) }, icon('folder'), 'Up to ' + dir.parent.name + '/') : null),
-    el('div', { class: 'divider' }),
-    howTo());
+    divider(), colorKey());
 }
 
-// ---------------------------------------------------------------- selection
+// ================================================================ selection + imports
 function selectFile(i, fly) {
   const d = state.data, v = state.view;
-  if (!d || i == null) return;
+  if (!d || i == null || state.tl) return;
+  const f = d.files[i];
+  if (isHidden(f)) { state.hidden.delete(KINDS[f.kind].id); filterPop.querySelector(`[data-kind="${KINDS[f.kind].id}"]`).checked = true; applyFilters(); }
   const b = d.layout.buildings[i];
   state.selected = { kind: 'file', index: i };
   v.showOutline(b.x, b.y, b.z, b.w, b.h, b.w);
   if (fly) v.focusBox(b.x, b.y, b.z, b.w, b.h, b.w);
-  renderFile(b.file);
+  if (!state.deps || state.deps.path !== f.path) { state.deps = null; v.clearArcs(); readImports(f); }
+  else drawArcs();
+  renderPanel();
 }
 function selectDir(dir, fly) {
   const d = state.data, v = state.view;
-  if (!d) return;
+  if (!d || !dir || state.tl) return;
   if (!dir.path) { clearSelection(); return; }
   const p = d.layout.plates[d.plateOf.get(dir)];
   state.selected = { kind: 'dir', dir };
+  state.deps = null; v.clearArcs();
   v.showOutline(p.x, p.y, p.z, p.w, PLATE_H, p.d);
   if (fly) v.focusBox(p.x, p.y, p.z, p.w, PLATE_H, p.d);
-  renderDir(dir);
+  renderPanel();
 }
 function clearSelection() {
-  state.selected = null;
-  if (state.view) state.view.hideOutline();
-  if (state.data) renderSummary();
+  state.selected = null; state.deps = null;
+  if (state.view) { state.view.hideOutline(); state.view.clearArcs(); }
+  renderPanel();
 }
 
-// ---------------------------------------------------------------- stage interaction
+const READABLE = new Set(['TypeScript', 'JavaScript', 'Python', 'Go', 'Rust', 'Java / Kotlin', 'C / C++', 'Other code', 'HTML', 'Styles', 'Docs']);
+const canReadImports = (f) => READABLE.has(CATEGORIES[f.cat].name) && f.size > 0 && f.size < 512 * 1024;
+
+async function readImports(f) {
+  if (!canReadImports(f)) return;
+  const id = ++state.depsId;
+  const d = state.data;
+  try {
+    const text = await loadFile(d.info, d.sha, f.path);
+    if (id !== state.depsId || state.data !== d) return;
+    const r = findImports(f.path, text, d.fileSet, d.dirSet);
+    state.deps = { path: f.path, ...r };
+  } catch (err) {
+    if (id !== state.depsId) return;
+    state.deps = { path: f.path, targets: [], external: [], error: err instanceof UserError ? err.message : 'Could not read this file.' };
+  }
+  drawArcs();
+  if (state.selected && state.selected.kind === 'file' && d.files[state.selected.index].path === f.path) {
+    const sec = $('deps-section');
+    if (sec) sec.replaceWith(depsSection(f));
+  }
+}
+
+function drawArcs() {
+  const d = state.data, dp = state.deps;
+  if (!d || !dp || !dp.targets.length) { state.view.clearArcs(); return; }
+  const src = d.layout.buildings[d.byPath.get(dp.path)];
+  const top = (b) => [b.x + b.w / 2, b.y + b.h, b.z + b.w / 2];
+  const arcs = [];
+  for (const t of dp.targets) {
+    if (t.kind === 'file') {
+      const i = d.byPath.get(t.path);
+      if (i == null || isHidden(d.files[i])) continue;
+      arcs.push({ from: top(src), to: top(d.layout.buildings[i]) });
+    } else {
+      const p = d.layout.plates[d.plateOf.get(d.dirByPath.get(t.path))];
+      if (p) arcs.push({ from: top(src), to: [p.x + p.w / 2, p.y + PLATE_H, p.z + p.d / 2] });
+    }
+  }
+  state.view.setArcs(arcs);
+}
+
+// ================================================================ time-lapse
+async function startTimelapse() {
+  const d = state.data;
+  if (!d || state.tl) return;
+  if (rate.remaining != null && rate.remaining < snapshotCount() * 2) {
+    toast(`Time-lapse needs up to ${snapshotCount() * 2} GitHub requests and only ${rate.remaining} are left this hour. Add a token or try later.`, 6000);
+    return;
+  }
+  stopFly();
+  $('tl-btn').disabled = true;
+  progress('Loading history snapshots…');
+  let points;
+  try {
+    points = await loadSnapshots(d.owner, d.repo, d.sha, d.info.created_at, d.tree, (done, total) => progress(`Loading snapshot ${done} of ${total}`));
+  } catch (err) {
+    toast(err instanceof UserError ? `${err.title}. ${err.message}` : 'Could not load the time-lapse.', 6000);
+    if (!(err instanceof UserError)) console.error(err);
+    return;
+  } finally {
+    progress(null);
+    $('tl-btn').disabled = false;
+  }
+  if (state.data !== d) return;
+  // One layout that holds every file that ever existed in the snapshots, so nothing jumps around.
+  const maxSize = new Map();
+  for (const p of points) for (const [path, size] of p.tree.files) maxSize.set(path, Math.max(size, maxSize.get(path) || 0));
+  const root = buildTree([...maxSize].map(([path, size]) => ({ type: 'blob', path, size })));
+  const layout = layoutCity(root);
+  const plateIdx = new Map(layout.plates.map((p, i) => [p.dir, i]));
+  const frames = points.map((p) => {
+    const sizes = new Map(p.tree.files);
+    const heights = new Float32Array(layout.buildings.length);
+    const plates = new Uint8Array(layout.plates.length);
+    plates[0] = 1;
+    let count = 0;
+    layout.buildings.forEach((b, i) => {
+      if (!sizes.has(b.file.path)) return;
+      heights[i] = layout.heightFor(sizes.get(b.file.path));
+      count++;
+      for (let dir = b.file.dir; dir; dir = dir.parent) plates[plateIdx.get(dir)] = 1;
+    });
+    return { date: Date.parse(p.date), heights, plates, count };
+  });
+  state.selected = null; state.deps = null;
+  closeResults();
+  const v = state.view;
+  v.hideOutline(); v.clearArcs(); v.setHover(-1);
+  v.setCity(layout);
+  v.setColors(layout.buildings.map((b) => CATEGORIES[b.file.cat].color));
+  state.tl = { layout, frames, t: 0, playing: true, shown: -1, plateFrame: -1 };
+  $('stage').classList.add('tl-active');
+  $('tl-bar').hidden = false;
+  $('tl-btn').setAttribute('aria-pressed', 'true');
+  $('tip').hidden = true;
+  setPlayIcon();
+  renderTimelapseFrame();
+  v.onFrame = (now, dt) => {
+    const tl = state.tl;
+    if (!tl || !tl.playing) return;
+    tl.t = Math.min(tl.frames.length - 1, tl.t + dt * 0.8);
+    if (tl.t >= tl.frames.length - 1) { tl.playing = false; setPlayIcon(); }
+    renderTimelapseFrame();
+  };
+  renderPanel();
+}
+
+function renderTimelapseFrame() {
+  const tl = state.tl, v = state.view;
+  const last = tl.frames.length - 1;
+  const i = Math.min(last, Math.floor(tl.t)), k = tl.t - i;
+  const a = tl.frames[i], b = tl.frames[Math.min(last, i + 1)];
+  const heights = new Float32Array(a.heights.length);
+  for (let j = 0; j < heights.length; j++) heights[j] = a.heights[j] + (b.heights[j] - a.heights[j]) * k;
+  v.heights = heights;
+  v.visible = null;
+  v.updateBuildings(true);
+  const near = Math.round(tl.t);
+  if (near !== tl.plateFrame) {
+    tl.plateFrame = near;
+    v.plateVisible = tl.frames[near].plates;
+    v.updatePlates();
+  }
+  const date = a.date + (b.date - a.date) * k;
+  $('tl-date').textContent = fmtMonth(date);
+  $('tl-count').textContent = plural(tl.frames[near].count, 'file');
+  $('tl-range').value = String(Math.round((tl.t / Math.max(1, last)) * 1000));
+  if (near !== tl.shown) { tl.shown = near; const c = $('tl-panel-count'); if (c) c.textContent = tl.frames[near].count.toLocaleString(); }
+}
+
+function renderTimelapsePanel() {
+  const tl = state.tl;
+  $('panel').replaceChildren(el('div', { class: 'section' },
+    kicker('Time-lapse'),
+    el('h2', { class: 'title' }, state.data.full),
+    el('p', { class: 'desc' }, `${plural(tl.frames.length, 'snapshot')} from ${fmtMonth(tl.frames[0].date)} to today. Buildings grow as files get bigger and appear when they are added.`),
+    el('div', { class: 'grid2' }, stat('Files then', '—'), stat('Files today', tl.frames[tl.frames.length - 1].count.toLocaleString())),
+    el('button', { type: 'button', class: 'btn wide', onclick: stopTimelapse }, icon('close'), 'Exit time-lapse')));
+  const firstStat = $('panel').querySelector('.stat .v');
+  if (firstStat) { firstStat.id = 'tl-panel-count'; firstStat.textContent = tl.frames[Math.round(tl.t)].count.toLocaleString(); }
+}
+
+function setPlayIcon() {
+  const playing = state.tl && state.tl.playing;
+  $('tl-play').replaceChildren(icon(playing ? 'pause' : 'play'));
+  $('tl-play').setAttribute('aria-label', playing ? 'Pause' : 'Play');
+}
+function stopTimelapse() {
+  if (!state.tl) return;
+  const v = state.view;
+  v.onFrame = null;
+  state.tl = null;
+  $('stage').classList.remove('tl-active');
+  $('tl-bar').hidden = true;
+  $('tl-btn').setAttribute('aria-pressed', 'false');
+  v.setCity(state.data.layout);
+  applyColors();
+  applyFilters();
+  renderPanel();
+}
+$('tl-btn').addEventListener('click', () => (state.tl ? stopTimelapse() : startTimelapse()));
+$('tl-close').addEventListener('click', stopTimelapse);
+$('tl-play').addEventListener('click', () => {
+  const tl = state.tl;
+  if (!tl) return;
+  if (!tl.playing && tl.t >= tl.frames.length - 1) tl.t = 0;
+  tl.playing = !tl.playing;
+  setPlayIcon();
+});
+$('tl-range').addEventListener('input', (e) => {
+  const tl = state.tl;
+  if (!tl) return;
+  tl.playing = false;
+  setPlayIcon();
+  tl.t = (Number(e.target.value) / 1000) * (tl.frames.length - 1);
+  renderTimelapseFrame();
+});
+
+// ================================================================ night + fly
+function setNight(on) {
+  state.night = on;
+  store.set('rc-night', on ? '1' : '0');
+  $('night-btn').setAttribute('aria-pressed', String(on));
+  if (state.view) state.view.setNight(on);
+  applyColors();
+  if (state.data && !state.tl && (state.colorMode === 'activity' || state.colorMode === 'age')) renderPanel();
+}
+$('night-btn').addEventListener('click', () => setNight(!state.night));
+$('night-btn').setAttribute('aria-pressed', String(state.night));
+
+function startFly() {
+  if (!state.data || state.flying) return;
+  state.flying = true;
+  state.view.startFly();
+  $('fly-hud').hidden = false;
+  $('fly-btn').setAttribute('aria-pressed', 'true');
+  $('tip').hidden = true;
+  state.view.renderer.domElement.focus();
+}
+function stopFly() {
+  if (!state.flying) return;
+  state.flying = false;
+  state.view.stopFly();
+  $('fly-hud').hidden = true;
+  $('fly-btn').setAttribute('aria-pressed', 'false');
+}
+$('fly-btn').addEventListener('click', () => (state.flying ? stopFly() : startFly()));
+$('fly-exit').addEventListener('click', stopFly);
+for (const [id, key] of [['fly-fwd', 'fwd'], ['fly-back', 'back']]) {
+  const b = $(id);
+  b.addEventListener('pointerdown', (e) => { e.preventDefault(); state.view && state.view.keys.add(key); });
+  for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) b.addEventListener(ev, () => state.view && state.view.keys.delete(key));
+}
+const FLY_KEYS = new Set(['w', 'a', 's', 'd', 'q', 'e', 'c', ' ', 'shift', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright']);
+document.addEventListener('keydown', (e) => {
+  if (!state.flying) return;
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName)) return;
+  const k = e.key.toLowerCase();
+  if (k === 'escape') { stopFly(); return; }
+  if (FLY_KEYS.has(k)) { e.preventDefault(); state.view.keys.add(k); }
+});
+document.addEventListener('keyup', (e) => { if (state.view) state.view.keys.delete(e.key.toLowerCase()); });
+window.addEventListener('blur', () => { if (state.view) state.view.keys.clear(); });
+
+function stopModes() {
+  stopFly();
+  if (state.tl) {
+    state.view.onFrame = null;
+    state.tl = null;
+    $('stage').classList.remove('tl-active');
+    $('tl-bar').hidden = true;
+    $('tl-btn').setAttribute('aria-pressed', 'false');
+  }
+  progress(null);
+}
+
+// ================================================================ stage interaction
 function bindStage() {
   const v = state.view, cv = v.renderer.domElement, tip = $('tip'), stage = $('stage');
-  let down = null, pending = null, raf = 0;
+  let down = null, pending = null, raf = 0, lastPt = null;
 
   const hover = () => {
     raf = 0;
-    if (!pending || !state.data) return;
+    if (!pending || !state.data || state.tl || state.flying) return;
     const { x, y } = pending;
     const hit = v.pick(x, y);
     if (!hit) { v.setHover(-1); tip.hidden = true; cv.style.cursor = ''; return; }
@@ -552,7 +762,8 @@ function bindStage() {
       const f = state.data.files[hit.index];
       v.setHover(hit.index);
       $('tip-title').textContent = f.path;
-      $('tip-sub').textContent = `${CATEGORIES[f.cat].name} · ${formatBytes(f.size)}`;
+      const h = state.history && state.history.per.get(f.path);
+      $('tip-sub').textContent = `${CATEGORIES[f.cat].name} · ${formatBytes(f.size)}` + (state.history ? ` · ${h ? plural(h.edits, 'recent edit') : 'no recent edits'}` : '');
     } else {
       v.setHover(-1);
       const dir = state.data.layout.plates[hit.index].dir;
@@ -570,14 +781,24 @@ function bindStage() {
   };
 
   cv.addEventListener('pointermove', (e) => {
+    if (state.flying) {
+      if (e.buttons && lastPt) v.look(e.clientX - lastPt.x, e.clientY - lastPt.y);
+      lastPt = { x: e.clientX, y: e.clientY };
+      return;
+    }
     if (e.pointerType !== 'mouse' || e.buttons) { tip.hidden = true; return; }
     pending = { x: e.clientX, y: e.clientY };
     if (!raf) raf = requestAnimationFrame(hover);
   });
   cv.addEventListener('pointerleave', () => { tip.hidden = true; v.setHover(-1); pending = null; });
-  cv.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY }; v.anim = null; });
+  cv.addEventListener('pointerdown', (e) => {
+    down = { x: e.clientX, y: e.clientY };
+    lastPt = { x: e.clientX, y: e.clientY };
+    v.anim = null;
+    if (state.flying) cv.setPointerCapture(e.pointerId);
+  });
   cv.addEventListener('pointerup', (e) => {
-    if (!down || !state.data) return;
+    if (!down || !state.data || state.tl) { down = null; return; }
     const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
     down = null;
     if (moved > 6) return;
@@ -589,19 +810,20 @@ function bindStage() {
 
   $('zoom-in').addEventListener('click', () => v.zoom(0.7));
   $('zoom-out').addEventListener('click', () => v.zoom(1.4));
-  $('zoom-reset').addEventListener('click', () => { if (state.data) v.fit(false); });
+  $('zoom-reset').addEventListener('click', () => { if (state.flying) stopFly(); else if (state.data) v.fit(false); });
 }
 
-// ---------------------------------------------------------------- search
+// ================================================================ search
 const search = $('search'), results = $('results');
 let matches = [], active = -1;
 
 function runSearch() {
   const q = search.value.trim().toLowerCase();
-  if (!q || !state.data) { closeResults(); return; }
+  if (!q || !state.data || state.tl) { closeResults(); return; }
   const scored = [];
   for (let i = 0; i < state.data.files.length; i++) {
     const f = state.data.files[i];
+    if (isHidden(f)) continue;
     const name = f.name.toLowerCase();
     let s = -1;
     if (name === q) s = 0;
@@ -625,7 +847,7 @@ function drawResults(total) {
       results.append(el('li', {
         role: 'option', id: 'opt-' + k, 'aria-selected': String(k === active),
         onmousedown: (e) => { e.preventDefault(); choose(k); },
-      }, el('span', { class: 'r-name' }, el('i', { class: 'swatch', style: `background:${CATEGORIES[f.cat].color}` }), f.name), el('span', { class: 'r-path' }, f.path)));
+      }, el('span', { class: 'r-name' }, el('i', { class: 'swatch', style: `background:${fileColor(f)}` }), f.name), el('span', { class: 'r-path' }, f.path)));
     });
     if (total > matches.length) results.append(el('li', { class: 'empty', role: 'option', 'aria-disabled': 'true' }, `${(total - matches.length).toLocaleString()} more — keep typing`));
   }
@@ -640,6 +862,7 @@ function closeResults() {
 function choose(k) {
   const i = matches[k];
   if (i == null) return;
+  if (state.flying) stopFly();
   selectFile(i, true);
   closeResults();
   search.blur();
@@ -659,29 +882,39 @@ search.addEventListener('keydown', (e) => {
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 $('search-kbd').textContent = isMac ? '⌘K' : 'Ctrl K';
 document.addEventListener('keydown', (e) => {
-  if ($('app').hidden) return;
-  const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName);
+  if ($('app').hidden || state.flying) return;
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
   if ((e.key === 'k' || e.key === 'K') && (e.metaKey || e.ctrlKey)) { e.preventDefault(); search.focus(); search.select(); }
   else if (e.key === '/' && !typing) { e.preventDefault(); search.focus(); }
-  else if (e.key === 'Escape' && !typing && $('token-modal').hidden) clearSelection();
+  else if (e.key === 'Escape' && !typing && $('token-modal').hidden) { if (state.tl) stopTimelapse(); else clearSelection(); }
 });
 
-// ---------------------------------------------------------------- share + export
+// ================================================================ share + export + copy
+async function copy(text, done) {
+  try { await navigator.clipboard.writeText(text); toast(done); }
+  catch { toast(text, 8000); }
+}
 $('share-btn').addEventListener('click', async () => {
   const url = location.href;
   const title = state.data ? `${state.data.full} as a city` : 'Repo City';
   if (navigator.share && window.matchMedia('(pointer: coarse)').matches) {
     try { await navigator.share({ title, url }); return; } catch (e) { if (e.name === 'AbortError') return; }
   }
-  try { await navigator.clipboard.writeText(url); toast('Link copied'); }
-  catch { toast(url); }
+  copy(url, 'Link copied');
 });
 $('export-btn').addEventListener('click', () => {
   if (!state.data) return;
-  state.view.exportPNG(`${state.data.full} · Repo City`, `${state.data.owner}-${state.data.repo}-city.png`);
+  const dark = state.night || currentTheme() === 'dark';
+  const c = state.view.snapshot(`${state.data.full} · Repo City`, dark ? 'rgba(237,238,240,.75)' : 'rgba(17,18,20,.7)');
+  c.toBlob((blob) => {
+    if (!blob) { toast('Could not create the image.'); return; }
+    const a = el('a', { href: URL.createObjectURL(blob), download: `${state.data.owner}-${state.data.repo}-city.png` });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  }, 'image/png');
 });
 
-// ---------------------------------------------------------------- landing form
+// ================================================================ landing form
 $('repo-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const parsed = parseRepo($('repo-input').value);
@@ -692,12 +925,12 @@ $('repo-form').addEventListener('submit', (e) => {
 });
 document.querySelectorAll('.chip[data-repo]').forEach((b) => b.addEventListener('click', () => navigate(parseRepo(b.dataset.repo))));
 
-// ---------------------------------------------------------------- token dialog
+// ================================================================ token dialog
 const modal = $('token-modal');
 let lastFocus = null;
 function openToken() {
   lastFocus = document.activeElement;
-  const has = !!store.get('rc-token');
+  const has = hasToken();
   $('token-input').value = '';
   $('token-status').textContent = has ? 'A token is saved in this browser.' : 'No token saved.';
   $('token-remove').hidden = !has;
@@ -716,8 +949,9 @@ $('token-save').addEventListener('click', () => {
   closeToken();
   toast('Token saved on this device');
   if (!$('app').hidden && !$('error').hidden) route();
+  else if (state.data && !state.selected) renderPanel();
 });
-$('token-remove').addEventListener('click', () => { store.del('rc-token'); closeToken(); toast('Token removed'); });
+$('token-remove').addEventListener('click', () => { store.del('rc-token'); closeToken(); toast('Token removed'); if (state.data && !state.selected) renderPanel(); });
 
-// ---------------------------------------------------------------- go
+// ================================================================ go
 route();

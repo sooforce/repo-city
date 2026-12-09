@@ -39,6 +39,25 @@ export function categorize(name) {
   return EXT.get(lower.slice(dot + 1)) ?? OTHER;
 }
 
+// File kinds, used by the "File kind" colour mode and by filters.
+export const KINDS = [
+  { id: 'code', name: 'Code', color: '#4F8CF7' },
+  { id: 'tests', name: 'Tests', color: '#E3B341' },
+  { id: 'docs', name: 'Docs', color: '#8E949C' },
+  { id: 'config', name: 'Config & data', color: '#3FB27F' },
+  { id: 'assets', name: 'Assets', color: '#C7B9A2' },
+];
+const TEST_DIR = /(^|\/)(__tests__|__mocks__|tests?|specs?|e2e|cypress|testdata|fixtures)\//i;
+const TEST_FILE = /(\.|_)(test|spec|tests)\.[a-z0-9]+$|_test\.go$|(^|\/)test_[^/]+\.py$|Tests?\.(java|kt|cs|swift)$/i;
+export function kindOf(path, cat) {
+  const c = CATEGORIES[cat].name;
+  if (c === 'Assets') return 4;
+  if (TEST_DIR.test(path) || TEST_FILE.test(path)) return 1;
+  if (c === 'Docs' || /^docs?\//i.test(path)) return 2;
+  if (c === 'Config & data') return 3;
+  return 0;
+}
+
 export function formatBytes(n) {
   if (!n) return '0 B';
   const u = ['B', 'KB', 'MB', 'GB'];
@@ -64,7 +83,8 @@ export function buildTree(entries) {
       d = c;
     }
     const name = parts[parts.length - 1];
-    d.files.push({ name, path: e.path, size: e.size || 0, cat: categorize(name), dir: d, depth: parts.length - 1, rank: 0 });
+    const cat = categorize(name);
+    d.files.push({ name, path: e.path, size: e.size || 0, cat, kind: kindOf(e.path, cat), dir: d, depth: parts.length - 1, rank: 0 });
   }
   finalize(root);
   return root;
@@ -148,8 +168,9 @@ export function layoutCity(root) {
   const n = out.buildings.length;
   const maxH = Math.min(22, Math.max(2.5, 2.5 + Math.sqrt(n) * 0.22));
   const lm = Math.log1p(maxSize) || 1;
+  out.heightFor = (size) => 0.12 + maxH * Math.pow(Math.log1p(size) / lm, 2.4);
   for (const b of out.buildings) {
-    b.h = 0.12 + maxH * Math.pow(Math.log1p(b.file.size) / lm, 2.4);
+    b.h = out.heightFor(b.file.size);
     b.y = (b.file.dir.depth + 1) * PLATE_H;
   }
   out.maxH = maxH;

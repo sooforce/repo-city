@@ -1,47 +1,53 @@
 # Repo City
 
+[![View as a city](https://sooforce.github.io/repo-city/badge.svg)](https://sooforce.github.io/repo-city/?repo=sooforce/repo-city)
+
 See any GitHub repository as a 3D city. Folders become raised districts and files become buildings: **height = file size, color = language**.
 
-Everything runs in the browser. The site asks GitHub's public API for the file list (two requests per repository) and draws the city with [three.js](https://threejs.org). There is no server or build step, and no sign-up.
+**Live site:** https://sooforce.github.io/repo-city/
+
+Everything runs in the browser with [three.js](https://threejs.org). There is no server or build step, and no sign-up.
 
 ## Features
 
-- Isometric 3D city made of clean, flat-shaded blocks that you can orbit, pan and zoom
-- Hover a building to see the file; click it for its size, language, depth, rank in its folder and a link to GitHub
-- Click a plate to inspect a folder
-- File search with `⌘K` / `Ctrl K` (or `/`)
-- Language breakdown by size
-- Share link (`?repo=owner/name`, optional `&ref=branch`) and PNG export
-- Light and dark themes that follow your system, with a toggle
-- Optional GitHub token for private repos and higher rate limits, stored only in your browser
-- Phone layout with a bottom panel
+- **3D city** you can orbit, pan and zoom. Hover a building to see the file; click it for details and a link to GitHub. Click a plate to inspect a folder.
+- **Import arcs.** Click a file to read it and draw arcs to every file it imports. Works for JS/TS, Python, Go, Rust, CSS/SCSS, C/C++, Java/Kotlin, HTML and Markdown links.
+- **Colour modes:** language, file kind (code, tests, docs, config, assets), activity (hotspots) and last change.
+- **Hotspots.** Reads recent commits to find the most-edited files (25 commits without a token, 120 with one).
+- **Filters** to hide tests, docs, config or assets.
+- **Time-lapse.** Play the repo's history and watch the city grow (8 snapshots, or 16 with a token).
+- **Night mode** with lit windows.
+- **Fly mode.** Fly through the streets: WASD to move, drag to look, E/Q for up/down, Shift for speed. Phones get on-screen buttons.
+- **Search** with `⌘K` / `Ctrl K` or `/`.
+- **Share link** (`?repo=owner/name`, optional `&ref=branch`), **PNG export**, and a **README badge** you can copy for any repo.
+- **Caching.** Commits and trees are stored in your browser, so revisiting a repo or its history uses no API requests.
+- Light and dark themes that follow your system, plus a phone layout.
 
 ## Run it locally
 
-ES modules need a web server, so double-clicking `index.html` won't work:
+ES modules need a web server:
 
 ```bash
 python3 -m http.server 8000
 # open http://localhost:8000
 ```
 
-## Publish on GitHub Pages
-
-1. Create a repository (for example `repo-city`) and upload these files to the root of its `main` branch.
-2. Go to **Settings → Pages**, set **Source** to *Deploy from a branch*, and choose `main` and `/ (root)`.
-3. After a minute or so the site is live at `https://<your-username>.github.io/repo-city/`.
-
 ## Files
 
 | File | What it does |
 | --- | --- |
-| `index.html` | Page structure: the landing page, the city view and the token dialog |
-| `style.css` | Design tokens (light and dark), layout and responsive rules |
-| `app.js` | 3D rendering, GitHub requests, search, panel, sharing, export and theme |
-| `layout.js` | Turns the file list into districts and buildings (squarified treemap); has no dependencies |
+| `index.html` | Page structure, icons and social preview tags |
+| `style.css` | Light and dark design tokens, layout and phone rules |
+| `app.js` | Interface: routing, panel, search, colour modes, filters, time-lapse, fly, sharing |
+| `city.js` | The 3D view: buildings, plates, arcs, night-window shader and fly camera |
+| `layout.js` | Turns a file list into districts and buildings (squarified treemap) |
+| `github.js` | GitHub API access with an IndexedDB cache |
+| `deps.js` | Finds imports in source files and matches them to repo files |
+| `badge.svg`, `og.png` | README badge and social preview image |
 
-## Notes
+## Limits
 
-- GitHub allows 60 unauthenticated API requests per hour per visitor. With a token the limit is 5,000.
-- For very large repositories (over 100,000 files) GitHub returns only part of the file list, and the city shows a notice.
+- GitHub allows 60 API requests per hour without a token. Opening a repo uses about 3; hotspots and time-lapse use more the first time. A token (saved only in your browser) raises the limit to 5,000.
 - Height uses file size because the GitHub tree API doesn't report line counts.
+- For repositories with more than 100,000 files, GitHub returns only part of the list.
+- Import detection is pattern-based, so unusual import styles may be missed.

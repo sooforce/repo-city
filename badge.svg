@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="150" height="20" viewBox="0 0 150 20" role="img" aria-label="Repo City: view as a city">
+  <title>Repo City: view as a city</title>
+  <linearGradient id="s" x2="0" y2="100%"><stop offset="0" stop-color="#fff" stop-opacity=".12"/><stop offset="1" stop-opacity=".12"/></linearGradient>
+  <clipPath id="r"><rect width="150" height="20" rx="3" fill="#fff"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="70" height="20" fill="#24292F"/>
+    <rect x="70" width="80" height="20" fill="#2F5BEA"/>
+    <rect width="150" height="20" fill="url(#s)"/>
+  </g>
+  <g fill="none" stroke="#9DB4FF" stroke-width="1.2" stroke-linejoin="round" transform="translate(5 3.5) scale(.55)">
+    <path d="M12 2 21 7v10l-9 5-9-5V7z"/><path d="M12 12 21 7M12 12v10M12 12 3 7"/>
+  </g>
+  <g fill="#fff" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11">
+    <text x="21" y="15" fill="#010101" fill-opacity=".3" textLength="44" lengthAdjust="spacingAndGlyphs">Repo City</text>
+    <text x="21" y="14" textLength="44" lengthAdjust="spacingAndGlyphs">Repo City</text>
+    <text x="76" y="15" fill="#010101" fill-opacity=".3" textLength="68" lengthAdjust="spacingAndGlyphs">view as a city</text>
+    <text x="76" y="14" textLength="68" lengthAdjust="spacingAndGlyphs">view as a city</text>
+  </g>
+</svg>
