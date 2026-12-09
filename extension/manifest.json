@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Repo City — view any GitHub repo as a city",
+  "short_name": "Repo City",
+  "version": "1.0.0",
+  "description": "Adds a \"View as city\" button to GitHub repository pages that opens the repo as an interactive 3D city.",
+  "icons": { "16": "icon16.png", "48": "icon48.png", "128": "icon128.png" },
+  "content_scripts": [
+    {
+      "matches": ["https://github.com/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "homepage_url": "https://sooforce.github.io/repo-city/"
+}

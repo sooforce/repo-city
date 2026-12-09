@@ -83,6 +83,7 @@ export class CityView {
     this.outline = new THREE.LineSegments(new THREE.EdgesGeometry(this.box), new THREE.LineBasicMaterial({ color: '#ffffff' }));
     this.outline.visible = false;
     this.arcs = new THREE.Group();
+    this.rings = null;
     this.scene.add(this.outline, this.arcs);
 
     this.nightU = { value: 0 };
@@ -119,6 +120,7 @@ export class CityView {
     this.sun.intensity = l.sun;
     this.outline.material.color.set(th.outline);
     this.arcs.children.forEach((m) => m.material.color.set(th.arc));
+    if (this.rings) this.rings.material.color.set(th.arc);
     if (this.plates) this.paintPlates();
   }
 
@@ -201,6 +203,7 @@ export class CityView {
       if (this[k]) { this.scene.remove(this[k]); this[k].material.dispose(); this[k].dispose(); this[k] = null; }
     }
     this.clearArcs();
+    this.clearRings();
     this.hovered = -1;
     this.outline.visible = false;
   }
@@ -277,6 +280,26 @@ export class CityView {
       dot.position.copy(b);
       this.arcs.add(tube, dot);
     }
+  }
+  // Outlines around package neighbourhoods (monorepos). rects: [{ x, y, z, w, d }]
+  setRings(rects) {
+    this.clearRings();
+    if (!rects.length) return;
+    const pts = [];
+    for (const r of rects) {
+      const y = r.y + 0.02, a = [r.x, y, r.z], b = [r.x + r.w, y, r.z], c = [r.x + r.w, y, r.z + r.d], d = [r.x, y, r.z + r.d];
+      pts.push(...a, ...b, ...b, ...c, ...c, ...d, ...d, ...a);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    this.rings = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: this.theme.arc, transparent: true, opacity: 0.9 }));
+    this.scene.add(this.rings);
+  }
+  clearRings() {
+    if (!this.rings) return;
+    this.scene.remove(this.rings);
+    this.rings.geometry.dispose(); this.rings.material.dispose();
+    this.rings = null;
   }
   clearArcs() {
     const mats = new Set();

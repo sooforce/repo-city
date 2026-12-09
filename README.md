@@ -21,6 +21,19 @@ Everything runs in the browser with [three.js](https://threejs.org). There is no
 - **Search** with `⌘K` / `Ctrl K` or `/`.
 - **Share link** (`?repo=owner/name`, optional `&ref=branch`), **PNG export**, and a **README badge** you can copy for any repo.
 - **Caching.** Commits and trees are stored in your browser, so revisiting a repo or its history uses no API requests.
+
+### Understanding and health checks
+
+- **Start here guide.** Finds the README, manifest, entry points, largest code area, busiest file, CI and tests, then gives a guided fly-through tour in reading order.
+- **District summaries.** Click a folder to see its languages, file kinds, biggest files, which folders it depends on, which depend on it, and the outside packages it uses.
+- **Monorepo awareness.** Detects packages (`package.json`, `go.mod`, `Cargo.toml`, `pyproject.toml` and more), outlines each one on the map and adds a "Package" colour mode.
+- **List view.** A sortable, filterable table of every file (size, edits, used by, risk) in the Files tab.
+- **Risk map.** Size × change frequency highlights the best refactoring candidates.
+- **Risky-file alerts.** Flags committed `.env` files, private keys, credential files, Terraform state, database dumps and junk files.
+- **Dependency health.** Reads npm, PyPI, Go, crates.io, Packagist and RubyGems manifests and checks every package against the [OSV](https://osv.dev) vulnerability database. Files that import a vulnerable package light up.
+- **Import map.** Scans the whole repo's imports (free for public repos) for "used by" lists and the most-imported files.
+- **Report.** One click exports a Markdown or PDF summary for a team or a code review.
+- **Browser extension.** Adds a "View as city" button to GitHub repo pages. See [`extension/`](extension/).
 - Light and dark themes that follow your system, plus a phone layout.
 
 ## Run it locally
@@ -43,6 +56,8 @@ python3 -m http.server 8000
 | `layout.js` | Turns a file list into districts and buildings (squarified treemap) |
 | `github.js` | GitHub API access with an IndexedDB cache |
 | `deps.js` | Finds imports in source files and matches them to repo files |
+| `analysis.js` | Start-here guide, packages, risky files, import scan, dependency health, risk and the report |
+| `extension/` | Browser extension that adds a "View as city" button to GitHub |
 | `badge.svg`, `og.png` | README badge and social preview image |
 
 ## Limits
@@ -51,3 +66,4 @@ python3 -m http.server 8000
 - Height uses file size because the GitHub tree API doesn't report line counts.
 - For repositories with more than 100,000 files, GitHub returns only part of the list.
 - Import detection is pattern-based, so unusual import styles may be missed.
+- Risky-file alerts check names only, and dependency versions taken from ranges are the lowest allowed version, so some findings need a human check.

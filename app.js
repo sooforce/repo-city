@@ -2,9 +2,13 @@ import { buildTree, layoutCity, languageStats, demoEntries, formatBytes, CATEGOR
 import { CityView, webglOK } from './city.js';
 import { store, UserError, rate, hasToken, loadRepo, loadHistory, historyDepth, loadSnapshots, snapshotCount, loadFile, treeEntries } from './github.js';
 import { findImports } from './deps.js';
+import { startHere, findPackages, namePackages, findAlerts, LEVELS, scanImports, scanLimit, scanTargets, folderDeps, checkDependencies, filesUsingVulnerable, riskScores, buildReport, reportHtml } from './analysis.js';
 
 // ================================================================ helpers
 const $ = (id) => document.getElementById(id);
+const pbody = () => $('panel-body');
+// replaceChildren for the panel, accepting nested arrays and nulls.
+const fillPanel = (...kids) => pbody().replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
 // Safe element builder: text always goes in via textContent, never as HTML.
 function el(tag, attrs = {}, ...kids) {
   const n = document.createElement(tag);
@@ -86,6 +90,8 @@ const state = {
   view: null, demo: null, data: null, selected: null, loadId: 0, parsed: null,
   colorMode: 'lang', hidden: new Set(), night: store.get('rc-night') === '1',
   history: null, historyBusy: false, deps: null, depsId: 0, tl: null, flying: false,
+  pkgs: null, alerts: null, stops: [], pkgJson: null, graph: null, scanBusy: false, health: null, healthBusy: false,
+  vulnFiles: new Map(), vulnManifests: new Set(), risk: null, tab: 'details', sort: { key: 'size', dir: -1 }, listFilter: '', tour: null,
 };
 
 // ================================================================ routing
@@ -163,7 +169,7 @@ async function load(parsed, force = false) {
   stopModes();
   state.parsed = parsed;
   $('error').hidden = true;
-  $('panel').replaceChildren();
+  fillPanel();
   $('stats').replaceChildren();
   $('repo-name').textContent = `${parsed.owner}/${parsed.repo}`;
   $('repo-name').href = `https://github.com/${parsed.owner}/${parsed.repo}`;
@@ -171,6 +177,8 @@ async function load(parsed, force = false) {
   document.title = `${parsed.owner}/${parsed.repo} · Repo City`;
   state.view.clearCity();
   state.selected = null; state.history = null; state.deps = null; state.data = null;
+  state.pkgs = null; state.alerts = null; state.stops = []; state.pkgJson = null; state.graph = null; state.health = null;
+  state.vulnFiles = new Map(); state.vulnManifests = new Set(); state.risk = null;
   closeResults();
   setLoading(`Reading ${parsed.owner}/${parsed.repo}…`);
   try {
@@ -196,12 +204,18 @@ async function load(parsed, force = false) {
     document.title = `${info.full_name} · Repo City`;
     state.view.renderer.domElement.setAttribute('aria-label', `${info.full_name} drawn as a 3D city with ${plural(root.count, 'file')}`);
     state.view.setCity(layout);
-    if (state.colorMode === 'activity' || state.colorMode === 'age') setColorMode('lang');
+    state.pkgs = findPackages(state.data);
+    state.alerts = findAlerts(state.data);
+    state.stops = startHere(state.data, null, null);
+    $('opt-package').disabled = !state.pkgs.list.length;
+    if (!['lang', 'kind', 'alerts'].includes(state.colorMode) && !(state.colorMode === 'package' && state.pkgs.list.length)) setColorMode('lang');
     applyColors();
     applyFilters();
+    applyRings();
     renderStats();
     renderPanel();
     setLoading(null);
+    enrich(state.data);
     if (r.tree.truncated) toast('Very large repo: GitHub sent only part of the file list, so some files are missing.', 5000);
   } catch (err) {
     if (id === state.loadId) showError(err);
@@ -214,8 +228,14 @@ const HEAT = ['#3B6FE0', '#E3B341', '#F0533A'];
 const AGE = ['#2FB5A3', '#4F8CF7', '#7C5BD6'];
 const neutral = () => NEUTRAL[state.night ? 'night' : currentTheme()];
 
+const PKG_COLORS = ['#4F8CF7', '#E3B341', '#2FB5A3', '#D16BA5', '#E0703E', '#9C6ADE', '#7CC8E8', '#3FB27F', '#C9564F', '#C7B9A2'];
+const RISK = ['#2FB5A3', '#E3B341', '#F0533A'];
 function fileColor(f, mode = state.colorMode) {
   if (mode === 'kind') return KINDS[f.kind].color;
+  if (mode === 'risk') { const r = state.risk && state.risk.map.get(f.path); return r == null ? neutral() : ramp(RISK, r); }
+  if (mode === 'package') { const p = state.pkgs && state.pkgs.ofFile.get(f.path); return p ? PKG_COLORS[p.index % PKG_COLORS.length] : neutral(); }
+  if (mode === 'alerts') { const l = state.alerts && state.alerts.ofFile.get(f.path); return l ? LEVELS[l].color : neutral(); }
+  if (mode === 'vulns') return state.vulnFiles.has(f.path) ? '#F0533A' : state.vulnManifests.has(f.path) ? '#E3B341' : neutral();
   if (mode === 'activity' || mode === 'age') {
     const h = state.history && state.history.per.get(f.path);
     if (!h) return neutral();
@@ -248,8 +268,14 @@ function applyFilters() {
 $('color-mode').addEventListener('change', async (e) => {
   const m = e.target.value;
   const prev = state.colorMode;
-  if ((m === 'activity' || m === 'age') && !state.history) {
+  if ((m === 'activity' || m === 'age' || m === 'risk') && !state.history) {
+    $('color-mode').value = prev;
     const ok = await ensureHistory();
+    if (!ok) { setColorMode(prev); return; }
+  }
+  if (m === 'vulns') {
+    $('color-mode').value = prev;
+    const ok = (await ensureHealth()) && (await ensureScan());
     if (!ok) { setColorMode(prev); return; }
   }
   setColorMode(m);
@@ -296,6 +322,8 @@ async function ensureHistory() {
     const h = await loadHistory(d.owner, d.repo, d.sha, (done, total) => progress(`Reading commit ${done} of ${total}`));
     if (state.data !== d) return false;
     state.history = h;
+    state.risk = riskScores(d, h);
+    state.stops = startHere(d, h, state.pkgJson);
     return true;
   } catch (err) {
     toast(err instanceof UserError ? `${err.title}. ${err.message}` : 'Could not read the history.', 6000);
@@ -330,9 +358,31 @@ function colorKey() {
     return el('div', { class: 'section' }, kicker('File kinds'),
       KINDS.map((k, i) => el('div', { class: 'key-row' }, el('span', {}, el('i', { class: 'swatch', style: `background:${k.color}` }), k.name), el('span', { class: 'mono muted' }, counts[i].toLocaleString()))));
   }
+  const grad = (stops) => el('div', { class: 'gradient', style: `background:linear-gradient(90deg,${stops.join(',')})` });
+  const sw = (c, label, right) => el('div', { class: 'key-row' }, el('span', {}, el('i', { class: 'swatch', style: `background:${c}` }), label), right != null ? el('span', { class: 'mono muted' }, right) : null);
+  if (m === 'package' && state.pkgs) {
+    return el('div', { class: 'section' }, kicker('Packages'),
+      state.pkgs.list.slice(0, 12).map((p) => sw(PKG_COLORS[p.index % PKG_COLORS.length], p.name, p.files.toLocaleString())),
+      sw(neutral(), 'Outside any package'));
+  }
+  if (m === 'alerts' && state.alerts) {
+    const c = { high: 0, medium: 0, low: 0 };
+    for (const l of state.alerts.ofFile.values()) c[l]++;
+    return el('div', { class: 'section' }, kicker('Risky files'), ['high', 'medium', 'low'].map((l) => sw(LEVELS[l].color, LEVELS[l].name, c[l])), sw(neutral(), 'Nothing found'));
+  }
+  if (m === 'vulns') {
+    return el('div', { class: 'section' }, kicker('Vulnerable imports'),
+      sw('#F0533A', 'Imports a vulnerable package', state.vulnFiles.size), sw('#E3B341', 'Manifest that lists one', state.vulnManifests.size), sw(neutral(), 'No known issue'),
+      el('p', { class: 'hint' }, 'Matches import names to vulnerable packages, so a few files may be missed or wrongly matched.'));
+  }
   const h = state.history;
   if (!h) return null;
-  const grad = (stops) => el('div', { class: 'gradient', style: `background:linear-gradient(90deg,${stops.join(',')})` });
+  if (m === 'risk') {
+    return el('div', { class: 'section' }, kicker('Risk'), grad(RISK),
+      el('div', { class: 'key-row' }, el('span', {}, 'Lower'), el('span', {}, 'Higher')),
+      sw(neutral(), 'Not code, or not changed recently'),
+      el('p', { class: 'hint' }, 'Risk = how big a code file is × how often it changed in the last ' + plural(h.commits, 'commit') + '. Big files that change a lot are where bugs tend to live.'));
+  }
   if (m === 'activity') {
     return el('div', { class: 'section' }, kicker('Activity'), grad(HEAT),
       el('div', { class: 'key-row' }, el('span', {}, '1 edit'), el('span', {}, plural(h.maxEdits, 'edit'))),
@@ -386,17 +436,37 @@ function renderStats() {
 
 function renderPanel() {
   if (!state.data) return;
+  $('panel').classList.toggle('list-mode', state.tab === 'files' && !state.tl);
+  $('panel-tabs').hidden = !!state.tl;
   if (state.tl) return renderTimelapsePanel();
+  if (state.tab === 'files') return renderList();
   const s = state.selected;
   if (s && s.kind === 'file') renderFile(state.data.files[s.index]);
   else if (s && s.kind === 'dir') renderDir(s.dir);
   else renderSummary();
 }
+function setTab(t) {
+  if (state.tab !== t) $('panel').scrollTop = 0;
+  state.tab = t;
+  for (const id of ['details', 'files']) {
+    const b = $('tab-' + id);
+    b.setAttribute('aria-selected', String(id === t));
+    b.tabIndex = id === t ? 0 : -1;
+  }
+  renderPanel();
+}
+$('tab-details').addEventListener('click', () => setTab('details'));
+$('tab-files').addEventListener('click', () => setTab('files'));
+$('panel-tabs').addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const t = state.tab === 'details' ? 'files' : 'details';
+  setTab(t); $('tab-' + t).focus();
+});
 
 function renderSummary() {
   const d = state.data, info = d.info;
   const meta = [`★ ${info.stargazers_count.toLocaleString()}`, info.language, info.license && info.license.spdx_id !== 'NOASSERTION' ? info.license.spdx_id : null].filter(Boolean).join(' · ');
-  $('panel').replaceChildren(
+  fillPanel(
     el('div', { class: 'section' },
       kicker('Repository'),
       el('h2', { class: 'title' }, info.full_name),
@@ -406,11 +476,107 @@ function renderSummary() {
         stat('Files', d.root.count.toLocaleString()), stat('Folders', d.root.folderCount.toLocaleString()),
         stat('Total size', formatBytes(d.root.size)),
         d.root.largest ? stat('Largest file', d.root.largest.name, () => selectFile(d.indexOf.get(d.root.largest), true)) : null),
-      el('p', { class: 'hint' }, 'Click a building to inspect a file and see what it imports, or a plate to inspect a folder.')),
+      el('p', { class: 'hint' }, 'Click a building to inspect a file, or a plate to inspect a folder.')),
+    divider(), startSection(),
+    state.pkgs && state.pkgs.list.length ? [divider(), packagesSection()] : null,
+    divider(), alertsSection(),
     divider(), colorKey(),
     divider(), historySection(),
+    state.risk && state.risk.top.length ? [divider(), riskSection()] : null,
+    divider(), healthSection(),
+    divider(), scanSection(),
+    divider(), reportSection(),
     divider(), badgeSection(),
     divider(), cacheNote());
+}
+
+function stopRow(s, k) {
+  return el('li', {}, el('button', { type: 'button', class: 'stop', onclick: () => startTour(k) },
+    el('span', { class: 'stop-n' }, String(k + 1)),
+    el('span', { class: 'stop-text' }, el('strong', {}, s.title), el('span', { class: 'mono muted' }, s.path + (s.kind === 'dir' ? '/' : '')))));
+}
+function startSection() {
+  const st = state.stops;
+  if (!st.length) return el('div', { class: 'section' }, kicker('Start here'), el('p', { class: 'hint' }, 'No obvious entry points found.'));
+  return el('div', { class: 'section' }, kicker('Start here'),
+    el('p', { class: 'hint' }, 'New to this codebase? Read these in order.'),
+    el('ol', { class: 'stops' }, st.map(stopRow)),
+    el('button', { type: 'button', class: 'btn btn-primary wide', onclick: () => startTour(0) }, icon('compass'), 'Take the guided tour'));
+}
+function packagesSection() {
+  const P = state.pkgs.list;
+  return el('div', { class: 'section' }, kicker('Packages', el('span', { class: 'mono muted' }, String(P.length))),
+    el('p', { class: 'hint' }, 'This is a monorepo. Each package is outlined on the map as its own neighbourhood.'),
+    el('ul', { class: 'pkg-list' }, P.slice(0, 15).map((p) => el('li', {}, el('button', { type: 'button', class: 'pkg', onclick: () => selectDir(state.data.dirByPath.get(p.path), true) },
+      el('i', { class: 'swatch', style: `background:${PKG_COLORS[p.index % PKG_COLORS.length]}` }),
+      el('span', { class: 'pkg-name' }, p.name), el('span', { class: 'mono muted' }, `${p.files} files · ${formatBytes(p.size)}`))))),
+    P.length > 15 ? el('p', { class: 'hint' }, `…and ${P.length - 15} more. See the full list in the report.`) : null,
+    state.colorMode !== 'package' ? el('button', { type: 'button', class: 'btn wide', onclick: () => { setColorMode('package'); applyColors(); renderPanel(); } }, icon('palette'), 'Color by package') : null);
+}
+function alertsSection() {
+  const A = state.alerts;
+  if (!A.groups.length) return el('div', { class: 'section' }, kicker('Risky files'), el('p', { class: 'hint ok' }, icon('check'), 'No secret-looking or junk files found by name.'));
+  return el('div', { class: 'section' }, kicker('Risky files', el('span', { class: 'mono muted' }, String(A.count))),
+    A.groups.map((g) => el('div', { class: 'alert alert-' + g.level },
+      el('div', { class: 'alert-head' }, el('span', { class: 'level' }, LEVELS[g.level].name), g.title),
+      el('ul', {}, g.files.slice(0, 4).map((f) => el('li', {}, el('button', { type: 'button', class: 'link mono', onclick: () => selectFile(state.data.byPath.get(f.path), true) }, f.path)))),
+      g.files.length > 4 ? el('span', { class: 'hint' }, `…and ${g.files.length - 4} more`) : null)),
+    el('p', { class: 'hint' }, 'Checked by file name only. Open each file to confirm it holds real secrets. Remember that anything ever committed stays in the git history.'),
+    state.colorMode !== 'alerts' ? el('button', { type: 'button', class: 'btn wide', onclick: () => { setColorMode('alerts'); applyColors(); renderPanel(); } }, icon('alert'), 'Show them on the map') : null);
+}
+function riskSection() {
+  const d = state.data;
+  return el('div', { class: 'section' }, kicker('Refactoring candidates'),
+    el('p', { class: 'hint' }, 'Big code files that change often. They are the most likely places for bugs.'),
+    el('ol', { class: 'hot-list' }, state.risk.top.slice(0, 5).map(([p, r]) => el('li', {},
+      el('button', { type: 'button', class: 'link', onclick: () => selectFile(d.byPath.get(p), true) }, p.split('/').pop()),
+      el('span', { class: 'mono muted' }, `risk ${Math.round(r * 100)}`)))),
+    state.colorMode !== 'risk' ? el('button', { type: 'button', class: 'btn wide', onclick: () => { setColorMode('risk'); applyColors(); renderPanel(); } }, icon('alert'), 'Color by risk') : null);
+}
+const SEV_COLOR = { CRITICAL: '#F0533A', HIGH: '#F0533A', MODERATE: '#E3B341', MEDIUM: '#E3B341', LOW: '#8E949C' };
+function healthSection() {
+  const H = state.health;
+  if (!H) {
+    return el('div', { class: 'section' }, kicker('Dependency health'),
+      el('p', { class: 'hint' }, 'Read package.json, requirements.txt, go.mod, Cargo.toml and similar files, then check every package against the OSV vulnerability database.' + (state.data.info.private ? ' Uses one GitHub request per manifest.' : ' Free: uses no GitHub API requests.')),
+      el('button', { type: 'button', class: 'btn wide', disabled: state.healthBusy, onclick: () => ensureHealth() }, icon('shield'), state.healthBusy ? 'Checking…' : 'Check dependencies'));
+  }
+  if (H.error) return el('div', { class: 'section' }, kicker('Dependency health'), el('p', { class: 'hint' }, H.error, ' ', el('a', { class: 'link', href: 'https://osv.dev', target: '_blank', rel: 'noopener' }, 'Open osv.dev')));
+  if (!H.packages.length) return el('div', { class: 'section' }, kicker('Dependency health'), el('p', { class: 'hint' }, H.manifests.length ? 'No pinned package versions found in the manifests.' : 'No package manifests found.'));
+  return el('div', { class: 'section' }, kicker('Dependency health'),
+    el('p', { class: H.vulnerable.length ? 'hint' : 'hint ok' }, H.vulnerable.length ? null : icon('check'),
+      `Checked ${plural(H.packages.length, 'package')} from ${plural(H.manifests.length, 'manifest')}. ` + (H.vulnerable.length ? `${plural(H.vulnerable.length, 'package')} with known vulnerabilities:` : 'No known vulnerabilities.')),
+    H.vulnerable.length ? el('ul', { class: 'vuln-list' }, H.vulnerable.slice(0, 10).map((v) => el('li', {},
+      el('div', { class: 'vuln-head' }, el('strong', {}, v.name), el('span', { class: 'mono muted' }, v.version + (v.exact ? '' : ' (range)')),
+        v.worst ? el('span', { class: 'sev', style: `background:${SEV_COLOR[v.worst] || '#8E949C'}` }, v.worst.toLowerCase()) : null),
+      el('div', { class: 'hint' }, (v.details[0] && v.details[0].summary) || '', ' ',
+        el('a', { class: 'link', href: `https://osv.dev/vulnerability/${encodeURIComponent(v.ids[0])}`, target: '_blank', rel: 'noopener' }, v.ids.length > 1 ? `${v.ids[0]} +${v.ids.length - 1}` : v.ids[0]))))) : null,
+    H.vulnerable.length > 10 ? el('p', { class: 'hint' }, `…and ${H.vulnerable.length - 10} more in the report.`) : null,
+    H.vulnerable.some((v) => !v.exact) ? el('p', { class: 'hint' }, '"Range" means the lowest version the manifest allows; the installed version may already be fixed.') : null,
+    H.vulnerable.length && state.colorMode !== 'vulns' ? el('button', { type: 'button', class: 'btn wide', disabled: state.scanBusy, onclick: async () => { if (await ensureScan()) { setColorMode('vulns'); applyColors(); renderPanel(); } } }, icon('shield'), 'Light up files that use them') : null);
+}
+function scanSection() {
+  const G = state.graph, d = state.data;
+  if (!G) {
+    const lim = scanLimit(d.info);
+    const n = scanTargets(d).length;
+    return el('div', { class: 'section' }, kicker('Import map'),
+      el('p', { class: 'hint' }, lim === 0 ? 'Add a token to scan a private repo.' : `Scan ${plural(n, 'source file')} to see folder dependencies, the most-imported files and who uses each file.` + (d.info.private ? ' Uses one GitHub request per file.' : ' Free: uses no GitHub API requests.')),
+      lim === 0 ? null : el('button', { type: 'button', class: 'btn wide', disabled: state.scanBusy || !n, onclick: () => ensureScan() }, icon('share2'), state.scanBusy ? 'Scanning…' : 'Scan imports'));
+  }
+  const most = [...G.usedBy].sort((a, b) => b[1].length - a[1].length).slice(0, 5);
+  return el('div', { class: 'section' }, kicker('Most imported files'),
+    el('p', { class: 'hint' }, `From ${plural(G.files, 'scanned file')}${G.scanned < G.total ? ` (of ${G.total.toLocaleString()})` : ''}. Click a folder to see what it depends on.`),
+    most.length ? el('ol', { class: 'hot-list' }, most.map(([p, l]) => el('li', {},
+      el('button', { type: 'button', class: 'link', onclick: () => selectFile(d.byPath.get(p), true) }, p.split('/').pop()),
+      el('span', { class: 'mono muted' }, `used by ${l.length}`)))) : el('p', { class: 'hint' }, 'No imports between files were found.'));
+}
+function reportSection() {
+  return el('div', { class: 'section' }, kicker('Report'),
+    el('p', { class: 'hint' }, 'A summary for your team: stats, start-here guide, risky files, hotspots and dependency health. It includes whatever you have loaded above.'),
+    el('div', { class: 'btn-row' },
+      el('button', { type: 'button', class: 'btn', onclick: () => exportReport('md') }, icon('download'), 'Markdown'),
+      el('button', { type: 'button', class: 'btn', onclick: () => exportReport('pdf') }, icon('file'), 'PDF')));
 }
 
 function closeBtn() {
@@ -446,36 +612,78 @@ function renderFile(f) {
   const depth = f.depth === 0 ? 'Repo root' : plural(f.depth, 'folder') + ' deep';
   const cat = CATEGORIES[f.cat];
   const h = state.history && state.history.per.get(f.path);
-  $('panel').replaceChildren(
+  const alert = state.alerts && state.alerts.ofFile.get(f.path);
+  const group = alert && state.alerts.groups.find((g) => g.files.includes(f));
+  const vul = state.vulnFiles.get(f.path);
+  const pkg = state.pkgs && state.pkgs.ofFile.get(f.path);
+  const risk = state.risk && state.risk.map.get(f.path);
+  const users = state.graph && state.graph.usedBy.get(f.path);
+  fillPanel(
     el('div', { class: 'section' },
       kicker('Selected file', closeBtn()),
       el('div', {}, el('h2', { class: 'title' }, f.name), el('div', { class: 'path' }, f.path)),
+      group ? el('div', { class: 'alert alert-' + alert }, el('div', { class: 'alert-head' }, el('span', { class: 'level' }, LEVELS[alert].name), group.title)) : null,
+      vul ? el('div', { class: 'alert alert-high' }, el('div', { class: 'alert-head' }, el('span', { class: 'level' }, 'Vulnerable'), 'Imports ' + [...new Set(vul)].join(', '))) : null,
       el('div', { class: 'grid2' },
         stat('Size', formatBytes(f.size)),
         el('div', { class: 'stat' }, el('span', { class: 'k' }, 'Language'),
           el('span', { class: 'v', style: 'display:flex;align-items:center;gap:6px' }, el('i', { class: 'swatch', style: `background:${cat.color}` }), cat.name)),
         stat('Depth', depth), stat('Rank', rank),
+        pkg ? stat('Package', pkg.name, () => selectDir(d.dirByPath.get(pkg.path), true)) : null,
         state.history ? stat('Recent edits', h ? plural(h.edits, 'edit') : 'None') : null,
-        state.history ? stat('Last change', h ? fmtDate(h.last) : 'Before ' + fmtDate(state.history.oldest)) : null),
+        state.history ? stat('Last change', h ? fmtDate(h.last) : 'Before ' + fmtDate(state.history.oldest)) : null,
+        risk != null ? stat('Risk', String(Math.round(risk * 100))) : null),
       el('a', { class: 'btn wide', href: `https://github.com/${d.owner}/${d.repo}/blob/${encPath(d.ref)}/${encPath(f.path)}`, target: '_blank', rel: 'noopener' }, icon('ext'), 'Open on GitHub'),
       f.dir.path ? el('button', { type: 'button', class: 'btn wide', onclick: () => selectDir(f.dir, true) }, icon('folder'), 'Show its folder') : null),
     divider(), depsSection(f),
+    users ? [divider(), el('div', { class: 'section' }, kicker('Used by', el('span', { class: 'mono muted' }, String(users.length))),
+      el('ul', { class: 'dep-list' }, users.slice(0, 30).map((p) => el('li', {}, el('button', { type: 'button', class: 'link', title: p, onclick: () => selectFile(d.byPath.get(p), true) }, icon('file'), p)))),
+      users.length > 30 ? el('p', { class: 'hint' }, `…and ${users.length - 30} more`) : null)] : null,
     divider(), colorKey());
 }
 
 function renderDir(dir) {
   const d = state.data;
-  $('panel').replaceChildren(
+  const pkg = state.pkgs && state.pkgs.list.find((p) => p.path === dir.path);
+  const langs = languageStats(dir);
+  const files = [];
+  (function walk(x) { files.push(...x.files); for (const c of x.dirs.values()) walk(c); })(dir);
+  const kinds = KINDS.map(() => 0);
+  files.forEach((f) => kinds[f.kind]++);
+  const biggest = [...files].sort((a, b) => b.size - a.size).slice(0, 5);
+  const fd = state.graph && folderDeps(state.graph, dir.path);
+  const depList = (rows, empty) => rows.length ? el('ul', { class: 'dep-list' }, rows.map(([p, n]) => el('li', {},
+    el('button', { type: 'button', class: 'link', title: p, onclick: () => { const t = d.dirByPath.get(p); if (t) selectDir(t, true); } }, icon('folder'), p + '/', el('span', { class: 'muted' }, ` · ${n}`))))) : el('p', { class: 'hint' }, empty);
+  fillPanel(
     el('div', { class: 'section' },
-      kicker('Selected folder', closeBtn()),
-      el('div', {}, el('h2', { class: 'title' }, dir.name + '/'), el('div', { class: 'path' }, dir.path + '/')),
+      kicker(pkg ? 'Package' : 'Selected folder', closeBtn()),
+      el('div', {}, el('h2', { class: 'title' }, pkg ? pkg.name : dir.name + '/'), el('div', { class: 'path' }, dir.path + '/')),
       el('div', { class: 'grid2' },
         stat('Files', dir.count.toLocaleString()), stat('Subfolders', dir.dirs.size.toLocaleString()),
         stat('Size', formatBytes(dir.size)),
         dir.largest ? stat('Largest file', dir.largest.name, () => selectFile(d.indexOf.get(dir.largest), true)) : null),
+      el('div', { class: 'kind-row' }, KINDS.map((k, i) => kinds[i] ? el('span', { class: 'mini-chip' }, el('i', { class: 'swatch', style: `background:${k.color}` }), `${kinds[i]} ${k.name.toLowerCase()}`) : null)),
       el('a', { class: 'btn wide', href: `https://github.com/${d.owner}/${d.repo}/tree/${encPath(d.ref)}/${encPath(dir.path)}`, target: '_blank', rel: 'noopener' }, icon('ext'), 'Open on GitHub'),
       dir.parent && dir.parent.path ? el('button', { type: 'button', class: 'btn wide', onclick: () => selectDir(dir.parent, true) }, icon('folder'), 'Up to ' + dir.parent.name + '/') : null),
-    divider(), colorKey());
+    divider(),
+    el('div', { class: 'section' }, kicker('Languages here'),
+      langs.map((s) => el('div', { class: 'bar-row' },
+        el('div', { class: 'bar-head' }, el('span', {}, el('i', { class: 'swatch', style: `background:${s.color}` }), s.name), el('span', {}, s.pct < 1 ? '<1%' : Math.round(s.pct) + '%')),
+        el('div', { class: 'bar' }, el('i', { style: `width:${Math.max(s.pct, 1)}%;background:${s.color}` }))))),
+    divider(),
+    el('div', { class: 'section' }, kicker('Biggest files'),
+      el('ol', { class: 'hot-list' }, biggest.map((f) => el('li', {},
+        el('button', { type: 'button', class: 'link', title: f.path, onclick: () => selectFile(d.indexOf.get(f), true) }, f.name),
+        el('span', { class: 'mono muted' }, formatBytes(f.size)))))),
+    divider(),
+    fd ? [
+      el('div', { class: 'section' }, kicker('Depends on'), depList(fd.dependsOn, 'Imports nothing from other folders.')),
+      divider(),
+      el('div', { class: 'section' }, kicker('Used by'), depList(fd.usedBy, 'No other folder imports from here.')),
+      fd.external.length ? [divider(), el('div', { class: 'section' }, kicker('Outside packages'), el('div', { class: 'chips' }, fd.external.map(([x, n]) => el('span', { class: 'mini-chip' }, `${x} · ${n}`))))] : null,
+    ] : el('div', { class: 'section' }, kicker('Dependencies'),
+      el('p', { class: 'hint' }, 'Scan the repo\'s imports to see which folders this one depends on, and which depend on it.'),
+      scanLimit(d.info) ? el('button', { type: 'button', class: 'btn wide', disabled: state.scanBusy, onclick: () => ensureScan() }, icon('share2'), state.scanBusy ? 'Scanning…' : 'Scan imports') : el('p', { class: 'hint' }, 'Add a token to scan a private repo.')));
 }
 
 // ================================================================ selection + imports
@@ -551,6 +759,195 @@ function drawArcs() {
   state.view.setArcs(arcs);
 }
 
+
+// ================================================================ background enrichment
+async function enrich(d) {
+  const rootPkg = d.byPath.has('package.json') ? 'package.json' : null;
+  if (rootPkg && d.files[d.byPath.get(rootPkg)].size < 512 * 1024) {
+    try {
+      const j = JSON.parse(await loadFile(d.info, d.sha, rootPkg));
+      if (state.data !== d) return;
+      state.pkgJson = j;
+      state.stops = startHere(d, state.history, j);
+    } catch { /* not critical */ }
+  }
+  if (state.pkgs.list.length) {
+    await namePackages(d, state.pkgs);
+    if (state.data !== d) return;
+  }
+  if (!state.tour) renderPanel();
+}
+
+function applyRings() {
+  const d = state.data;
+  if (!d || !state.pkgs || state.tl) return;
+  state.view.setRings(state.pkgs.list.map((p) => d.layout.plates[d.plateOf.get(d.dirByPath.get(p.path))]).filter(Boolean)
+    .map((pl) => ({ x: pl.x, y: pl.y + PLATE_H, z: pl.z, w: pl.w, d: pl.d })));
+}
+
+async function ensureScan() {
+  if (state.graph) return true;
+  const d = state.data;
+  if (!d || state.scanBusy) return false;
+  if (!scanLimit(d.info)) { toast('Add a GitHub token to scan a private repo.'); return false; }
+  state.scanBusy = true;
+  renderPanel();
+  progress('Scanning imports…');
+  try {
+    const g = await scanImports(d, (done, total) => progress(`Reading file ${done.toLocaleString()} of ${total.toLocaleString()}`));
+    if (state.data !== d) return false;
+    state.graph = g;
+    if (state.health) state.vulnFiles = filesUsingVulnerable(g, state.health.vulnerable);
+    return true;
+  } catch (err) {
+    toast(err instanceof UserError ? `${err.title}. ${err.message}` : 'Could not scan the imports.', 6000);
+    if (!(err instanceof UserError)) console.error(err);
+    return false;
+  } finally {
+    state.scanBusy = false;
+    progress(null);
+    if (state.data === d) { renderPanel(); if (state.colorMode === 'vulns') applyColors(); }
+  }
+}
+
+async function ensureHealth() {
+  if (state.health) return !state.health.error;
+  const d = state.data;
+  if (!d || state.healthBusy) return false;
+  state.healthBusy = true;
+  renderPanel();
+  progress('Checking dependencies…');
+  try {
+    const h = await checkDependencies(d, (msg) => progress(msg));
+    if (state.data !== d) return false;
+    state.health = h;
+    state.vulnManifests = new Set(h.vulnerable.flatMap((v) => v.manifests));
+    if (state.graph) state.vulnFiles = filesUsingVulnerable(state.graph, h.vulnerable);
+    if (h.error) toast(h.error, 5000);
+    return !h.error;
+  } catch (err) {
+    toast('Could not check dependencies.', 5000);
+    console.error(err);
+    return false;
+  } finally {
+    state.healthBusy = false;
+    progress(null);
+    if (state.data === d) renderPanel();
+  }
+}
+
+// ================================================================ list view
+const COLS = [
+  { key: 'name', label: 'File', get: (f) => f.path.toLowerCase(), show: () => true },
+  { key: 'size', label: 'Size', get: (f) => f.size, show: () => true, fmt: (f) => formatBytes(f.size) },
+  { key: 'edits', label: 'Edits', get: (f) => (state.history.per.get(f.path) || { edits: 0 }).edits, show: () => !!state.history, fmt: (f) => String((state.history.per.get(f.path) || { edits: 0 }).edits || '–') },
+  { key: 'used', label: 'Used by', get: (f) => (state.graph.usedBy.get(f.path) || []).length, show: () => !!state.graph, fmt: (f) => String((state.graph.usedBy.get(f.path) || []).length || '–') },
+  { key: 'risk', label: 'Risk', get: (f) => state.risk.map.get(f.path) ?? -1, show: () => !!(state.risk && state.risk.map.size), fmt: (f) => { const r = state.risk.map.get(f.path); return r == null ? '–' : String(Math.round(r * 100)); } },
+];
+const LIST_MAX = 300;
+function renderList() {
+  const d = state.data;
+  const cols = COLS.filter((c) => c.show());
+  if (!cols.find((c) => c.key === state.sort.key)) state.sort = { key: 'size', dir: -1 };
+  const col = cols.find((c) => c.key === state.sort.key);
+  const q = state.listFilter.trim().toLowerCase();
+  const rows = d.files.filter((f) => !isHidden(f) && (!q || f.path.toLowerCase().includes(q)));
+  rows.sort((a, b) => { const x = col.get(a), y = col.get(b); return (x < y ? -1 : x > y ? 1 : 0) * state.sort.dir || a.path.localeCompare(b.path); });
+  const selPath = state.selected && state.selected.kind === 'file' ? d.files[state.selected.index].path : null;
+  const filter = el('input', { type: 'search', class: 'text-input list-filter', placeholder: 'Filter by path', value: state.listFilter, 'aria-label': 'Filter files by path' });
+  filter.addEventListener('input', () => {
+    state.listFilter = filter.value;
+    const pos = filter.selectionStart;
+    renderList();
+    const nf = pbody().querySelector('.list-filter');
+    nf.focus(); nf.setSelectionRange(pos, pos);
+  });
+  const th = (c) => el('th', { scope: 'col', 'aria-sort': c.key === state.sort.key ? (state.sort.dir > 0 ? 'ascending' : 'descending') : 'none', class: c.key === 'name' ? '' : 'num' },
+    el('button', { type: 'button', class: 'th-btn', onclick: () => { state.sort = { key: c.key, dir: c.key === state.sort.key ? -state.sort.dir : (c.key === 'name' ? 1 : -1) }; renderList(); } },
+      c.label, c.key === state.sort.key ? (state.sort.dir > 0 ? ' ↑' : ' ↓') : ''));
+  const body = rows.slice(0, LIST_MAX).map((f) => {
+    const i = d.byPath.get(f.path);
+    return el('tr', { class: f.path === selPath ? 'sel' : null },
+      el('td', {}, el('button', { type: 'button', class: 'row-btn', title: f.path, onclick: () => selectFile(i, true) },
+        el('i', { class: 'swatch', style: `background:${fileColor(f)}` }),
+        el('span', { class: 'row-text' }, el('span', { class: 'row-name' }, f.name), el('span', { class: 'row-path' }, f.dir.path ? f.dir.path + '/' : '/')))),
+      cols.slice(1).map((c) => el('td', { class: 'num mono' }, c.fmt(f))));
+  });
+  fillPanel(el('div', { class: 'section list-section' },
+    el('div', { class: 'list-top' }, filter),
+    el('p', { class: 'hint' }, rows.length > LIST_MAX ? `Showing ${LIST_MAX} of ${rows.length.toLocaleString()} files. Filter or sort to find others.` : plural(rows.length, 'file') + (state.hidden.size ? ' (some kinds are hidden by the filter)' : '')),
+    el('div', { class: 'table-wrap' }, el('table', { class: 'file-table' },
+      el('caption', { class: 'sr-only' }, 'Files in the repository. Column headers sort the table.'),
+      el('thead', {}, el('tr', {}, cols.map(th))), el('tbody', {}, body))),
+    !state.history || !state.graph ? el('p', { class: 'hint' }, 'More columns appear after you find hotspots (edits, risk) or scan imports (used by) in the Details tab.') : null));
+}
+
+// ================================================================ guided tour
+function startTour(i = 0) {
+  if (!state.data || !state.stops.length) return;
+  if (state.tl) stopTimelapse();
+  stopFly();
+  state.tour = { i: 0 };
+  if (state.tab !== 'details') setTab('details');
+  $('tour-bar').hidden = false;
+  $('stage').classList.add('touring');
+  tourGo(i);
+}
+function tourGo(i) {
+  const st = state.stops;
+  if (!state.tour) return;
+  if (i >= st.length) { endTour(); toast('Tour finished. Happy exploring!'); return; }
+  i = Math.max(0, i);
+  state.tour.i = i;
+  const s = st[i], d = state.data;
+  if (s.kind === 'file') selectFile(d.byPath.get(s.path), true);
+  else selectDir(d.dirByPath.get(s.path), true);
+  $('tour-step').textContent = `Step ${i + 1} of ${st.length}`;
+  $('tour-title').textContent = s.title;
+  $('tour-path').textContent = s.path + (s.kind === 'dir' ? '/' : '');
+  $('tour-why').textContent = s.why;
+  $('tour-prev').disabled = i === 0;
+  $('tour-next-label').textContent = i === st.length - 1 ? 'Finish' : 'Next';
+}
+function endTour() {
+  if (!state.tour) return;
+  state.tour = null;
+  $('tour-bar').hidden = true;
+  $('stage').classList.remove('touring');
+}
+$('tour-prev').addEventListener('click', () => state.tour && tourGo(state.tour.i - 1));
+$('tour-next').addEventListener('click', () => state.tour && tourGo(state.tour.i + 1));
+$('tour-close').addEventListener('click', endTour);
+$('start-btn').addEventListener('click', () => (state.tour ? endTour() : startTour(0)));
+
+// ================================================================ report
+async function exportReport(kind) {
+  const d = state.data;
+  if (!d) return;
+  if (!state.health && !d.info.private) await ensureHealth();
+  if (state.data !== d) return;
+  const md = buildReport({
+    data: d, history: state.history, risk: state.risk || { top: [] }, alerts: state.alerts, deps: state.health, graph: state.graph,
+    pkgs: state.pkgs, stops: state.stops, langs: d.langs, siteUrl: location.origin + location.pathname.replace(/index\.html$/, ''),
+  });
+  const name = `${d.owner}-${d.repo}-report`;
+  if (kind === 'md') {
+    const a = el('a', { href: URL.createObjectURL(new Blob([md], { type: 'text/markdown' })), download: name + '.md' });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    toast('Report downloaded');
+    return;
+  }
+  const frame = el('iframe', { title: 'Report', style: 'position:fixed;width:0;height:0;border:0;right:0;bottom:0' });
+  frame.srcdoc = reportHtml(md, `${d.full} — code report`);
+  frame.onload = () => {
+    try { frame.contentWindow.focus(); frame.contentWindow.print(); } catch { toast('Could not open the print dialog. Use the Markdown report instead.'); }
+    setTimeout(() => frame.remove(), 60000);
+  };
+  document.body.append(frame);
+  toast('Choose "Save as PDF" in the print dialog', 5000);
+}
+
 // ================================================================ time-lapse
 async function startTimelapse() {
   const d = state.data;
@@ -560,6 +957,7 @@ async function startTimelapse() {
     return;
   }
   stopFly();
+  endTour();
   $('tl-btn').disabled = true;
   progress('Loading history snapshots…');
   let points;
@@ -642,13 +1040,13 @@ function renderTimelapseFrame() {
 
 function renderTimelapsePanel() {
   const tl = state.tl;
-  $('panel').replaceChildren(el('div', { class: 'section' },
+  fillPanel(el('div', { class: 'section' },
     kicker('Time-lapse'),
     el('h2', { class: 'title' }, state.data.full),
     el('p', { class: 'desc' }, `${plural(tl.frames.length, 'snapshot')} from ${fmtMonth(tl.frames[0].date)} to today. Buildings grow as files get bigger and appear when they are added.`),
     el('div', { class: 'grid2' }, stat('Files then', '—'), stat('Files today', tl.frames[tl.frames.length - 1].count.toLocaleString())),
     el('button', { type: 'button', class: 'btn wide', onclick: stopTimelapse }, icon('close'), 'Exit time-lapse')));
-  const firstStat = $('panel').querySelector('.stat .v');
+  const firstStat = pbody().querySelector('.stat .v');
   if (firstStat) { firstStat.id = 'tl-panel-count'; firstStat.textContent = tl.frames[Math.round(tl.t)].count.toLocaleString(); }
 }
 
@@ -668,6 +1066,7 @@ function stopTimelapse() {
   v.setCity(state.data.layout);
   applyColors();
   applyFilters();
+  applyRings();
   renderPanel();
 }
 $('tl-btn').addEventListener('click', () => (state.tl ? stopTimelapse() : startTimelapse()));
@@ -702,6 +1101,7 @@ $('night-btn').setAttribute('aria-pressed', String(state.night));
 
 function startFly() {
   if (!state.data || state.flying) return;
+  endTour();
   state.flying = true;
   state.view.startFly();
   $('fly-hud').hidden = false;
@@ -736,6 +1136,7 @@ window.addEventListener('blur', () => { if (state.view) state.view.keys.clear();
 
 function stopModes() {
   stopFly();
+  endTour();
   if (state.tl) {
     state.view.onFrame = null;
     state.tl = null;
@@ -763,7 +1164,8 @@ function bindStage() {
       v.setHover(hit.index);
       $('tip-title').textContent = f.path;
       const h = state.history && state.history.per.get(f.path);
-      $('tip-sub').textContent = `${CATEGORIES[f.cat].name} · ${formatBytes(f.size)}` + (state.history ? ` · ${h ? plural(h.edits, 'recent edit') : 'no recent edits'}` : '');
+      const pk = state.pkgs && state.pkgs.ofFile.get(f.path);
+      $('tip-sub').textContent = `${CATEGORIES[f.cat].name} · ${formatBytes(f.size)}` + (state.history ? ` · ${h ? plural(h.edits, 'recent edit') : 'no recent edits'}` : '') + (pk ? ` · ${pk.name}` : '');
     } else {
       v.setHover(-1);
       const dir = state.data.layout.plates[hit.index].dir;
@@ -886,7 +1288,8 @@ document.addEventListener('keydown', (e) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
   if ((e.key === 'k' || e.key === 'K') && (e.metaKey || e.ctrlKey)) { e.preventDefault(); search.focus(); search.select(); }
   else if (e.key === '/' && !typing) { e.preventDefault(); search.focus(); }
-  else if (e.key === 'Escape' && !typing && $('token-modal').hidden) { if (state.tl) stopTimelapse(); else clearSelection(); }
+  else if (e.key === 'Escape' && !typing && $('token-modal').hidden) { if (state.tour) endTour(); else if (state.tl) stopTimelapse(); else clearSelection(); }
+  else if (state.tour && !typing && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) { e.preventDefault(); tourGo(state.tour.i + (e.key === 'ArrowRight' ? 1 : -1)); }
 });
 
 // ================================================================ share + export + copy
