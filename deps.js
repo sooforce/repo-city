@@ -30,7 +30,7 @@ function all(re, text, group = 1) {
 }
 
 // Returns { targets: [{ path, kind: 'file' | 'dir' }], external: [names] }
-export function findImports(path, text, files, dirs) {
+export function findImports(path, text, files, dirs, opts = {}) {
   const ext = extOf(path);
   const here = dirOf(path);
   const targets = new Map();
@@ -103,7 +103,14 @@ export function findImports(path, text, files, dirs) {
     const block = /\bimport\s*\(([\s\S]*?)\)/g;
     let b;
     while ((b = block.exec(t))) specs.push(...all(/"([^"]+)"/g, b[1]));
+    const mod = opts.goModule;
     for (const spec of specs) {
+      if (mod && (spec === mod || spec.startsWith(mod + '/'))) {
+        const rel = spec.slice(mod.length + 1);
+        if (!rel) targets.set('', 'dir');
+        else if (dirs.has(rel)) targets.set(rel, 'dir');
+        continue;
+      }
       let found = null;
       for (const d of dirs) if (d && (spec === d || spec.endsWith('/' + d)) && (!found || d.length > found.length)) found = d;
       if (found) targets.set(found, 'dir');

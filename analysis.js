@@ -10,7 +10,7 @@ const IGNORED_DIR = /(^|\/)(node_modules|vendor|third_party|bower_components|__f
 
 // ---------------------------------------------------------------- start here
 const ENTRY_PATTERNS = [
-  /^src\/main\.(ts|tsx|js|jsx|mjs)$/, /^src\/index\.(ts|tsx|js|jsx|mjs)$/, /^index\.(ts|js|mjs)$/, /^main\.(ts|js|mjs)$/,
+  /^src\/main\.(ts|tsx|js|jsx|mjs)$/, /^src\/index\.(ts|tsx|js|jsx|mjs)$/, /^source\/index\.(ts|tsx|js|mjs)$/, /^lib\/index\.(ts|js|mjs)$/, /^index\.(ts|js|mjs)$/, /^main\.(ts|js|mjs)$/,
   /^src\/app\.(ts|tsx|js|jsx)$/i, /^app\.(js|ts)$/, /^server\.(js|ts)$/, /^src\/server\.(ts|js)$/,
   /^main\.go$/, /^cmd\/[^/]+\/main\.go$/, /^src\/main\.rs$/, /^src\/lib\.rs$/,
   /^(src\/)?[\w-]+\/__main__\.py$/, /^main\.py$/, /^app\.py$/, /^manage\.py$/,
@@ -36,13 +36,27 @@ export function startHere(data, history, pkgJson) {
   if (pkgJson) {
     const cands = [];
     const pushMain = (v) => { if (typeof v === 'string') cands.push(v.replace(/^\.\//, '')); };
-    pushMain(pkgJson.main); pushMain(pkgJson.module); pushMain(pkgJson.source);
+    // "exports" can be a string, { ".": ... } or nested conditions like { import, require, default }.
+    const walkExports = (x, depth = 0) => {
+      if (depth > 4 || x == null) return;
+      if (typeof x === 'string') { pushMain(x); return; }
+      if (Array.isArray(x)) { x.forEach((y) => walkExports(y, depth + 1)); return; }
+      if (typeof x === 'object') {
+        if ('.' in x) { walkExports(x['.'], depth + 1); return; }
+        for (const k of ['source', 'import', 'default', 'require', 'node', 'module']) if (k in x) { walkExports(x[k], depth + 1); return; }
+      }
+    };
+    pushMain(pkgJson.source); walkExports(pkgJson.exports); pushMain(pkgJson.module); pushMain(pkgJson.main);
     if (typeof pkgJson.bin === 'string') pushMain(pkgJson.bin); else if (pkgJson.bin) Object.values(pkgJson.bin).forEach(pushMain);
     for (const c of cands) {
-      // prefer source over built output: dist/index.js -> src/index.ts
-      const src = c.replace(/^(dist|lib|build|out)\//, 'src/').replace(/\.(m|c)?js$/, '');
-      const hit = [c, src + '.ts', src + '.tsx', src + '.js', src + '.mjs'].find(has);
-      if (hit && entries < 2) { addFile(hit, 'Entry point', 'Where the program starts (from package.json).'); entries++; }
+      if (entries >= 2) break;
+      // prefer source over built output: dist/index.js -> src/index.ts (or source/, lib/)
+      const stem = c.replace(/\.(d\.ts|m?js|cjs)$/, '');
+      const rest = stem.replace(/^(dist|distribution|build|out|lib|esm|cjs|umd)\//, '');
+      const tries = [c];
+      for (const dir of ['src', 'source', 'lib', '']) for (const ext of ['.ts', '.tsx', '.mts', '.js', '.mjs', '.jsx']) tries.push((dir ? dir + '/' : '') + rest + ext);
+      const hit = tries.find((p) => has(p) && !seen.has(p));
+      if (hit) { addFile(hit, 'Entry point', 'Where the program starts (from package.json).'); entries++; }
     }
   }
   for (const re of ENTRY_PATTERNS) {
@@ -63,17 +77,27 @@ export function startHere(data, history, pkgJson) {
   if (areas[0]) addDir(areas[0][0], 'Largest code area', `${areas[0][1]} code files live here. Most of the work happens in this folder.`);
 
   if (history) {
-    const hot = [...history.per.entries()].filter(([p]) => has(p) && !seen.has(p) && !/(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|[^/]+\.lock|CHANGELOG[^/]*)$/i.test(p)).sort((a, b) => b[1].edits - a[1].edits)[0];
+    const isCode = (p) => KINDS[data.files[data.byPath.get(p)].kind].id === 'code';
+    const hot = [...history.per.entries()].filter(([p]) => has(p) && isCode(p) && !seen.has(p) && !/(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|[^/]+\.lock|CHANGELOG[^/]*)$/i.test(p)).sort((a, b) => b[1].edits - a[1].edits)[0];
     if (hot) addFile(hot[0], 'Busiest file', `Edited ${hot[1].edits} times in the last ${history.commits} commits. This is where active work happens.`);
   }
-  const ci = find(/^\.github\/workflows\/[^/]+\.ya?ml$/);
+  const ci = find(/^\.github\/workflows\/[^/]*(test|ci|build|check|main|lint)[^/]*\.ya?ml$/i) || find(/^\.github\/workflows\/[^/]+\.ya?ml$/);
   if (ci) addFile(ci.path, 'How it is tested', 'The CI workflow that builds and tests every change.');
   else { const mk = rootFiles.find((f) => f.name === 'Makefile'); if (mk) addFile(mk.path, 'Build commands', 'Common commands for building and testing.'); }
 
+  // Where the tests live: the first folder named like tests/ (or the folder holding *_test files).
   const testDirs = new Map();
-  for (const f of data.files) if (KINDS[f.kind].id === 'tests') { const d = dirOf(f.path).split('/').slice(0, 2).join('/'); if (d) testDirs.set(d, (testDirs.get(d) || 0) + 1); }
-  const t = [...testDirs].sort((a, b) => b[1] - a[1])[0];
-  if (t) addDir(t[0], 'Where the tests are', `${t[1]} test files. Tests show how the code is meant to be used.`);
+  for (const f of data.files) {
+    if (KINDS[f.kind].id !== 'tests') continue;
+    const parts = f.path.split('/');
+    const at = parts.findIndex((p, k) => k < parts.length - 1 && /^(__tests__|tests?|specs?|e2e|integration)$/i.test(p));
+    const key = at >= 0 ? parts.slice(0, at + 1).join('/') : dirOf(f.path);
+    const e = testDirs.get(key) || { n: 0, first: f.path };
+    e.n++; testDirs.set(key, e);
+  }
+  const t = [...testDirs].sort((a, b) => b[1].n - a[1].n)[0];
+  if (t && t[0]) addDir(t[0], 'Where the tests are', `${t[1].n} test files. Tests show how the code is meant to be used.`);
+  else if (t) addFile(t[1].first, 'Where the tests are', `Tests sit next to the code they check (${t[1].n} test files at the top level). They show how the code is meant to be used.`);
 
   const contributing = rootFiles.find((f) => /^contributing(\.\w+)?$/i.test(f.name)) || find(/^(\.github|docs)\/contributing(\.\w+)?$/i);
   if (contributing) addFile(contributing.path, 'How to contribute', 'Conventions and the process for making changes.');
@@ -162,7 +186,7 @@ export function scanTargets(data) {
 }
 
 export async function scanImports(data, onProgress) {
-  const key = `scan:${data.full}:${data.sha}`;
+  const key = `scan2:${data.full}:${data.sha}`;
   const cached = await idb.get(key);
   if (cached) return buildGraph(data, cached.files, cached.scanned, cached.total);
   const targets = scanTargets(data);
@@ -174,7 +198,7 @@ export async function scanImports(data, onProgress) {
       const f = targets[next++];
       try {
         const text = await loadFile(data.info, data.sha, f.path);
-        const r = findImports(f.path, text, data.fileSet, data.dirSet);
+        const r = findImports(f.path, text, data.fileSet, data.dirSet, { goModule: data.goModule });
         out[f.path] = [r.targets.map((t) => (t.kind === 'dir' ? t.path + '/' : t.path)), r.external];
       } catch { /* skip unreadable files */ }
       done++;
@@ -187,29 +211,30 @@ export async function scanImports(data, onProgress) {
 }
 
 function buildGraph(data, files, scanned, total) {
-  const imports = new Map(), usedBy = new Map(), external = new Map();
+  const imports = new Map(), usedBy = new Map(), usedByDir = new Map(), external = new Map();
   for (const [path, [targets, ext]] of Object.entries(files)) {
     imports.set(path, targets.map((t) => (t.endsWith('/') ? { path: t.slice(0, -1), kind: 'dir' } : { path: t, kind: 'file' })));
     external.set(path, ext);
     for (const t of targets) {
-      if (t.endsWith('/')) continue;
+      if (t.endsWith('/')) { const k = t.slice(0, -1); if (!usedByDir.has(k)) usedByDir.set(k, []); usedByDir.get(k).push(path); continue; }
       if (!usedBy.has(t)) usedBy.set(t, []);
       usedBy.get(t).push(path);
     }
   }
-  return { imports, usedBy, external, scanned, total, files: Object.keys(files).length };
+  return { imports, usedBy, usedByDir, external, scanned, total, files: Object.keys(files).length };
 }
 
 // Folder-level dependencies for a district.
 export function folderDeps(graph, dirPath) {
   const inside = (p) => p === dirPath || p.startsWith(dirPath + '/');
-  const group = (p) => { const d = dirOf(p); return d || '(repo root)'; };
+  const group = (p) => dirOf(p);
   const dependsOn = new Map(), usedBy = new Map();
   for (const [src, targets] of graph.imports) {
     const sIn = inside(src);
     for (const t of targets) {
       const tIn = inside(t.path);
-      if (sIn && !tIn) { const g = t.kind === 'dir' ? t.path : group(t.path); dependsOn.set(g, (dependsOn.get(g) || 0) + 1); }
+      if (sIn && !tIn && !(t.kind === 'dir' && t.path === '' && dirPath)) { const g = t.kind === 'dir' ? t.path : group(t.path); dependsOn.set(g, (dependsOn.get(g) || 0) + 1); }
+      if (sIn && t.kind === 'dir' && t.path === '' && dirPath) dependsOn.set('', (dependsOn.get('') || 0) + 1);
       if (!sIn && tIn) { const g = group(src); usedBy.set(g, (usedBy.get(g) || 0) + 1); }
     }
   }

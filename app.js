@@ -342,6 +342,13 @@ function stat(k, v, onClick) {
     onClick ? el('button', { type: 'button', class: 'v', onclick: onClick, title: v }, v) : el('span', { class: 'v', title: v }, v));
 }
 const kicker = (text, ...extra) => el('div', { class: 'kicker' }, text, ...extra);
+// Short display names: just the file name, or folder/name when two entries share a name.
+function shortNames(paths) {
+  const count = new Map();
+  for (const p of paths) { const n = p.split('/').pop(); count.set(n, (count.get(n) || 0) + 1); }
+  return new Map(paths.map((p) => { const parts = p.split('/'); const n = parts.pop(); return [p, count.get(n) > 1 && parts.length ? parts.pop() + '/' + n : n]; }));
+}
+const dirLabel = (p) => (p ? p + '/' : '(repo root)');
 const divider = () => el('div', { class: 'divider' });
 
 function colorKey() {
@@ -402,8 +409,8 @@ function historySection() {
     const hot = [...h.per.entries()].filter(([p]) => state.data.byPath.has(p)).sort((a, b) => b[1].edits - a[1].edits).slice(0, 5);
     return el('div', { class: 'section' }, kicker('Hotspots'),
       el('p', { class: 'hint' }, `Most edited files in the last ${plural(h.commits, 'commit')}:`),
-      hot.length ? el('ol', { class: 'hot-list' }, hot.map(([p, e]) => el('li', {},
-        el('button', { type: 'button', class: 'link', onclick: () => selectFile(state.data.byPath.get(p), true) }, p.split('/').pop()),
+      hot.length ? el('ol', { class: 'hot-list' }, hot.map(([p, e], k, arr) => el('li', {},
+        el('button', { type: 'button', class: 'link', title: p, onclick: () => selectFile(state.data.byPath.get(p), true) }, shortNames(arr.map((x) => x[0])).get(p)),
         el('span', { class: 'mono muted' }, plural(e.edits, 'edit'))))) : el('p', { class: 'hint' }, 'None of them are in the current file list.'),
       state.colorMode !== 'activity' ? el('button', { type: 'button', class: 'btn wide', onclick: () => { setColorMode('activity'); applyColors(); renderPanel(); } }, icon('flame'), 'Color by activity') : null);
   }
@@ -528,8 +535,8 @@ function riskSection() {
   const d = state.data;
   return el('div', { class: 'section' }, kicker('Refactoring candidates'),
     el('p', { class: 'hint' }, 'Big code files that change often. They are the most likely places for bugs.'),
-    el('ol', { class: 'hot-list' }, state.risk.top.slice(0, 5).map(([p, r]) => el('li', {},
-      el('button', { type: 'button', class: 'link', onclick: () => selectFile(d.byPath.get(p), true) }, p.split('/').pop()),
+    el('ol', { class: 'hot-list' }, state.risk.top.slice(0, 5).map(([p, r], k, arr) => el('li', {},
+      el('button', { type: 'button', class: 'link', title: p, onclick: () => selectFile(d.byPath.get(p), true) }, shortNames(arr.map((x) => x[0])).get(p)),
       el('span', { class: 'mono muted' }, `risk ${Math.round(r * 100)}`)))),
     state.colorMode !== 'risk' ? el('button', { type: 'button', class: 'btn wide', onclick: () => { setColorMode('risk'); applyColors(); renderPanel(); } }, icon('alert'), 'Color by risk') : null);
 }
@@ -567,9 +574,14 @@ function scanSection() {
   const most = [...G.usedBy].sort((a, b) => b[1].length - a[1].length).slice(0, 5);
   return el('div', { class: 'section' }, kicker('Most imported files'),
     el('p', { class: 'hint' }, `From ${plural(G.files, 'scanned file')}${G.scanned < G.total ? ` (of ${G.total.toLocaleString()})` : ''}. Click a folder to see what it depends on.`),
-    most.length ? el('ol', { class: 'hot-list' }, most.map(([p, l]) => el('li', {},
-      el('button', { type: 'button', class: 'link', onclick: () => selectFile(d.byPath.get(p), true) }, p.split('/').pop()),
-      el('span', { class: 'mono muted' }, `used by ${l.length}`)))) : el('p', { class: 'hint' }, 'No imports between files were found.'));
+    most.length ? el('ol', { class: 'hot-list' }, most.map(([p, l], k, arr) => el('li', {},
+      el('button', { type: 'button', class: 'link', title: p, onclick: () => selectFile(d.byPath.get(p), true) }, shortNames(arr.map((x) => x[0])).get(p)),
+      el('span', { class: 'mono muted' }, `used by ${l.length}`)))) : null,
+    !most.length && G.usedByDir.size ? [el('p', { class: 'hint' }, 'This project imports whole folders (packages). Most imported:'),
+      el('ol', { class: 'hot-list' }, [...G.usedByDir].sort((a, b) => b[1].length - a[1].length).slice(0, 5).map(([p, l]) => el('li', {},
+        el('button', { type: 'button', class: 'link', onclick: () => { const t = d.dirByPath.get(p); if (t && p) selectDir(t, true); } }, dirLabel(p)),
+        el('span', { class: 'mono muted' }, `used by ${l.length}`))))] : null,
+    !most.length && !G.usedByDir.size ? el('p', { class: 'hint' }, 'No imports between files were found.') : null);
 }
 function reportSection() {
   return el('div', { class: 'section' }, kicker('Report'),
@@ -595,7 +607,7 @@ function depsSection(f) {
       body.push(el('ul', { class: 'dep-list' }, dp.targets.map((t) => el('li', {}, el('button', { type: 'button', class: 'link', title: t.path, onclick: () => {
         if (t.kind === 'file') selectFile(state.data.byPath.get(t.path), true);
         else selectDir(state.data.dirByPath.get(t.path), true);
-      } }, icon(t.kind === 'file' ? 'file' : 'folder'), t.path)))));
+      } }, icon(t.kind === 'file' ? 'file' : 'folder'), t.kind === 'file' ? t.path : dirLabel(t.path))))));
     }
     if (dp.external.length) {
       body.push(el('p', { class: 'hint' }, 'From outside the repo:'));
@@ -653,7 +665,7 @@ function renderDir(dir) {
   const biggest = [...files].sort((a, b) => b.size - a.size).slice(0, 5);
   const fd = state.graph && folderDeps(state.graph, dir.path);
   const depList = (rows, empty) => rows.length ? el('ul', { class: 'dep-list' }, rows.map(([p, n]) => el('li', {},
-    el('button', { type: 'button', class: 'link', title: p, onclick: () => { const t = d.dirByPath.get(p); if (t) selectDir(t, true); } }, icon('folder'), p + '/', el('span', { class: 'muted' }, ` · ${n}`))))) : el('p', { class: 'hint' }, empty);
+    el('button', { type: 'button', class: 'link', title: dirLabel(p), onclick: () => { const t = d.dirByPath.get(p); if (t) selectDir(t, true); } }, icon('folder'), dirLabel(p), el('span', { class: 'muted' }, ` · ${n}`))))) : el('p', { class: 'hint' }, empty);
   fillPanel(
     el('div', { class: 'section' },
       kicker(pkg ? 'Package' : 'Selected folder', closeBtn()),
@@ -727,7 +739,7 @@ async function readImports(f) {
   try {
     const text = await loadFile(d.info, d.sha, f.path);
     if (id !== state.depsId || state.data !== d) return;
-    const r = findImports(f.path, text, d.fileSet, d.dirSet);
+    const r = findImports(f.path, text, d.fileSet, d.dirSet, { goModule: d.goModule });
     state.deps = { path: f.path, ...r };
   } catch (err) {
     if (id !== state.depsId) return;
@@ -762,6 +774,9 @@ function drawArcs() {
 
 // ================================================================ background enrichment
 async function enrich(d) {
+  if (d.byPath.has('go.mod')) {
+    try { const m = /^module\s+(\S+)/m.exec(await loadFile(d.info, d.sha, 'go.mod')); if (m) d.goModule = m[1]; } catch { /* optional */ }
+  }
   const rootPkg = d.byPath.has('package.json') ? 'package.json' : null;
   if (rootPkg && d.files[d.byPath.get(rootPkg)].size < 512 * 1024) {
     try {
