@@ -2,6 +2,8 @@
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-A7PmU2K29AmrhyGrYRTlaVy4A3X2KhTtF654oTTbML8=' 'sha256-fca1tDwPMocoPiPwM3ux8yp+bw85H5hHsVYlQiAEYyk='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob: https://avatars.githubusercontent.com https://*.workers.dev; connect-src 'self' https://api.github.com https://raw.githubusercontent.com https://api.osv.dev https://*.workers.dev; worker-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Repo City — see any codebase as a city</title>
 <meta name="description" content="Paste a GitHub repository and explore it as a 3D city. Folders become districts, files become buildings.">
@@ -34,8 +36,12 @@
 <link rel="stylesheet" href="style.css">
 <script type="importmap">
 { "imports": {
-  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  "three": "./vendor/three/three.module.min.js",
+  "three/addons/": "./vendor/three/addons/"
+},
+  "integrity": {
+  "./vendor/three/three.module.min.js": "sha384-IDC7sAMAIMB/TZ6dgKKPPAKZ2bXXXP8+FBMBC8cU319eBhKITx+PaalhfDkDNH28",
+  "./vendor/three/addons/controls/OrbitControls.js": "sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"
 } }
 </script>
 <script type="module" src="app.js"></script>
@@ -76,6 +82,9 @@
   <symbol id="i-share2" viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m8.2 10.9 7.6-3.8M8.2 13.1l7.6 3.8"/></symbol>
   <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
   <symbol id="i-left" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+  <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21s-6-5.3-6-11a6 6 0 0 1 12 0c0 5.7-6 11-6 11z"/><circle cx="12" cy="10" r="2.2"/></symbol>
+  <symbol id="i-mail" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 6.5 8.5 6.5 8.5-6.5"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11"/></symbol>
   <symbol id="i-github" viewBox="0 0 24 24"><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></symbol>
 </svg>
 
@@ -85,6 +94,7 @@
     <a class="brand" href="./"><svg class="ic brand-ic"><use href="#i-logo"/></svg><span>Repo City</span></a>
     <nav class="nav">
       <a href="#how">How it works</a>
+      <button type="button" class="btn account-btn" aria-haspopup="menu" aria-expanded="false" hidden></button>
       <button type="button" class="icon-btn theme-toggle" aria-label="Switch theme">
         <svg class="ic only-dark"><use href="#i-sun"/></svg><svg class="ic only-light"><use href="#i-moon"/></svg>
       </button>
@@ -160,6 +170,7 @@
     <div class="actions">
       <button type="button" class="btn" id="share-btn"><svg class="ic"><use href="#i-share"/></svg><span class="label">Share</span></button>
       <button type="button" class="btn btn-primary" id="export-btn"><svg class="ic"><use href="#i-download"/></svg><span class="label">Export PNG</span></button>
+      <button type="button" class="btn account-btn" aria-haspopup="menu" aria-expanded="false" hidden></button>
       <button type="button" class="icon-btn theme-toggle" aria-label="Switch theme">
         <svg class="ic only-dark"><use href="#i-sun"/></svg><svg class="ic only-light"><use href="#i-moon"/></svg>
       </button>
@@ -183,6 +194,8 @@
             <option value="package" id="opt-package">Package</option>
             <option value="alerts">Risky files</option>
             <option value="vulns">Vulnerable imports</option>
+            <option value="unused">Unused files</option>
+            <option value="cycles">Import cycles</option>
           </select>
         </div>
         <div class="pop-wrap">
@@ -197,7 +210,7 @@
         <button type="button" class="tool" id="fly-btn" aria-pressed="false"><svg class="ic"><use href="#i-plane"/></svg><span class="tool-label">Fly</span></button>
         <button type="button" class="tool" id="tl-btn"><svg class="ic"><use href="#i-clock"/></svg><span class="tool-label">Time-lapse</span></button>
       </div>
-      <div id="progress" class="progress" role="status" hidden><div class="spinner small" aria-hidden="true"></div><span id="progress-text"></span></div>
+      <div id="progress" class="progress" role="status" hidden><div class="spinner small" aria-hidden="true"></div><span id="progress-text"></span><button type="button" class="link" id="progress-cancel" hidden>Cancel</button></div>
       <div id="tl-bar" class="tl-bar" hidden>
         <button type="button" class="icon-btn" id="tl-play" aria-label="Pause"></button>
         <div class="tl-mid">
@@ -233,8 +246,11 @@
         <div class="error-card">
           <h2 id="error-title">Something went wrong</h2>
           <p id="error-text"></p>
+          <p id="error-reset" class="mono muted" hidden></p>
           <div class="error-actions">
-            <button type="button" class="btn" data-open-token><svg class="ic"><use href="#i-key"/></svg>Add a token</button>
+            <button type="button" class="btn" id="error-retry"><svg class="ic"><use href="#i-reset"/></svg>Try again</button>
+            <button type="button" class="btn" id="error-signin" hidden><svg class="ic"><use href="#i-github"/></svg>Sign in with GitHub</button>
+            <button type="button" class="btn" id="error-token" data-open-token><svg class="ic"><use href="#i-key"/></svg>Add a token</button>
             <a class="btn btn-primary" href="./">Try another repo</a>
           </div>
         </div>
@@ -261,8 +277,14 @@
 <div id="token-modal" class="modal" hidden>
   <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="token-title">
     <div class="modal-head">
-      <h2 id="token-title">GitHub token</h2>
+      <h2 id="token-title">Connect GitHub</h2>
       <button type="button" class="icon-btn" id="token-close" aria-label="Close"><svg class="ic"><use href="#i-close"/></svg></button>
+    </div>
+    <div id="signin-section" class="signin-section" hidden>
+      <button type="button" class="btn btn-primary btn-lg wide-btn" id="signin-btn"><svg class="ic"><use href="#i-github"/></svg>Sign in with GitHub</button>
+      <label class="check"><input type="checkbox" id="signin-private"> Also allow private repositories</label>
+      <p class="muted small">Private access asks GitHub for the "repo" permission, which also allows changes. Repo City only reads. Your token stays in this browser.</p>
+      <div class="or"><span>or paste a token</span></div>
     </div>
     <p>A token lets you open private repos and raises GitHub's limit from 60 to 5,000 requests an hour. Use a <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">fine-grained token</a> with read-only <em>Contents</em> access.</p>
     <p class="muted small">It is saved only in this browser and sent only to api.github.com.</p>
@@ -277,6 +299,12 @@
 </div>
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<div id="account-menu" class="account-menu" role="menu" hidden>
+  <p id="account-who" class="muted small"></p>
+  <button type="button" role="menuitem" class="menu-item" id="account-token"><svg class="ic"><use href="#i-key"/></svg>Token settings</button>
+  <button type="button" role="menuitem" class="menu-item" id="account-signout"><svg class="ic"><use href="#i-logout"/></svg>Sign out</button>
+</div>
+<div id="sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 <noscript><p style="padding:24px">Repo City needs JavaScript to draw the city.</p></noscript>
 </body>
 </html>

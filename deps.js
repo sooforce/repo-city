@@ -35,7 +35,11 @@ export function findImports(path, text, files, dirs, opts = {}) {
   const here = dirOf(path);
   const targets = new Map();
   const external = new Set();
-  const addFile = (p) => { if (p && p !== path && files.has(p)) { targets.set(p, 'file'); return true; } return false; };
+  let typeOnly = false; // set while resolving an `import type` (erased at build time)
+  const addFile = (p) => {
+    if (p && p !== path && files.has(p)) { if (!typeOnly || targets.get(p) !== 'file') targets.set(p, typeOnly ? (targets.get(p) || 'type') : 'file'); return true; }
+    return false;
+  };
   const tryFiles = (base, exts, indexNames = []) => {
     if (base == null) return false;
     if (addFile(base)) return true;
@@ -50,13 +54,19 @@ export function findImports(path, text, files, dirs, opts = {}) {
 
   if (/^(m?[jt]sx?|c[jt]s|m[jt]s|vue|svelte|astro)$/.test(ext)) {
     const t = stripComments(text);
-    const specs = [
-      ...all(/\bimport\s+(?:type\s+)?(?:[\w*{}\s,$]+?\s+from\s+)?['"]([^'"\n]+)['"]/g, t),
-      ...all(/\bexport\s+(?:type\s+)?[\w*{}\s,$]*?\s+from\s+['"]([^'"\n]+)['"]/g, t),
+    const typeSpecs = new Set([
+      ...all(/\bimport\s+type\s+[\w*{}\s,$]+?\s+from\s+['"]([^'"\n]+)['"]/g, t),
+      ...all(/\bexport\s+type\s+[\w*{}\s,$]*?\s+from\s+['"]([^'"\n]+)['"]/g, t),
+    ]);
+    const valueSpecs = new Set([
+      ...all(/\bimport\s+(?![Tt]ype\s)(?:[\w*{}\s,$]+?\s+from\s+)?['"]([^'"\n]+)['"]/g, t),
+      ...all(/\bexport\s+(?!type\s)[\w*{}\s,$]*?\s+from\s+['"]([^'"\n]+)['"]/g, t),
       ...all(/\brequire\(\s*['"]([^'"\n]+)['"]\s*\)/g, t),
       ...all(/\bimport\(\s*['"]([^'"\n]+)['"]\s*\)/g, t),
-    ];
+    ]);
+    const specs = [...valueSpecs, ...[...typeSpecs].filter((x) => !valueSpecs.has(x))];
     for (const raw of specs) {
+      typeOnly = !valueSpecs.has(raw);
       const spec = raw.split('?')[0];
       const noJs = spec.replace(/\.(m|c)?js$/, '');
       if (spec.startsWith('.')) {
@@ -161,7 +171,7 @@ export function findImports(path, text, files, dirs, opts = {}) {
     }
   }
   return {
-    targets: [...targets].map(([p, kind]) => ({ path: p, kind })).slice(0, 80),
+    targets: [...targets].map(([p, kind]) => (kind === 'type' ? { path: p, kind: 'file', typeOnly: true } : { path: p, kind })).slice(0, 80),
     external: [...external].filter(Boolean).slice(0, 40),
   };
 }

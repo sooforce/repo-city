@@ -97,6 +97,13 @@ export class CityView {
     this.fly = null;
     this.keys = new Set();
     this.last = performance.now();
+    this.dirty = true;
+    this.lod = 0;
+    this.lodMask = null;
+    this.markers = new THREE.Group();
+    this.scene.add(this.markers);
+    this.controls.addEventListener('change', () => { this.dirty = true; });
+    this.controls.addEventListener('end', () => { if (this.onSettle) setTimeout(() => this.onSettle && this.onSettle(), 400); });
     this.running = true;
     this.ro = new ResizeObserver(() => this.resize());
     this.ro.observe(container);
@@ -119,12 +126,15 @@ export class CityView {
     this.hemi.intensity = l.hemi;
     this.sun.intensity = l.sun;
     this.outline.material.color.set(th.outline);
-    this.arcs.children.forEach((m) => m.material.color.set(th.arc));
+    this.arcs.children.forEach((m) => { if (!m.material.userData.fixed) m.material.color.set(th.arc); });
+    this.markers.children.forEach((m) => { if (m.userData.themed) m.material.color.set(th.outline); });
+    this.dirty = true;
     if (this.rings) this.rings.material.color.set(th.arc);
     if (this.plates) this.paintPlates();
   }
 
   setNight(on) {
+    this.dirty = true;
     this.night = !!on;
     this.nightU.value = this.night ? 1 : 0;
     this.applyTheme(this.uiTheme);
@@ -139,6 +149,14 @@ export class CityView {
     this.plates = new THREE.InstancedMesh(this.box, new THREE.MeshLambertMaterial(), P.length);
     this.colors = B.map(() => new THREE.Color('#888888'));
     this.visible = null;
+    // Level of detail: in very large cities, tiny buildings are hidden when the camera is far away.
+    this.lod = 0; this.lodMask = null; this.keep = -1;
+    this.lodCuts = null;
+    if (B.length > 6000) {
+      const hs = B.map((b) => b.h).sort((a, b) => a - b);
+      this.lodCuts = [0, hs[Math.floor(hs.length * 0.3)], hs[Math.floor(hs.length * 0.55)]];
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+    } else this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.heights = null;
     this.plateVisible = null;
     this.updateBuildings();
@@ -150,6 +168,7 @@ export class CityView {
 
   // colors: array of hex strings, one per building
   setColors(colors) {
+    this.dirty = true;
     if (!this.buildings) return;
     colors.forEach((c, i) => this.colors[i].set(c));
     for (let i = 0; i < colors.length; i++) {
@@ -160,6 +179,7 @@ export class CityView {
 
   // visible: Uint8Array or null; heights: Float32Array or null (time-lapse)
   setVisibility(visible, heights, plateVisible) {
+    this.dirty = true;
     this.visible = visible || null;
     this.heights = heights || null;
     this.plateVisible = plateVisible || null;
@@ -171,11 +191,12 @@ export class CityView {
     const m = new THREE.Matrix4();
     this.layout.buildings.forEach((b, i) => {
       const h = this.heights ? this.heights[i] : b.h;
-      if ((this.visible && !this.visible[i]) || h < 0.01) m.makeScale(0, 0, 0);
+      if ((this.visible && !this.visible[i]) || (this.lodMask && !this.lodMask[i] && i !== this.keep) || h < 0.01) m.makeScale(0, 0, 0);
       else { m.makeScale(b.w, h, b.w); m.setPosition(b.x, b.y, b.z); }
       this.buildings.setMatrixAt(i, m);
     });
     this.buildings.instanceMatrix.needsUpdate = true;
+    this.dirty = true;
     if (!skipBounds) this.buildings.computeBoundingSphere();
   }
 
@@ -188,6 +209,7 @@ export class CityView {
     });
     this.plates.instanceMatrix.needsUpdate = true;
     this.plates.computeBoundingSphere();
+    this.dirty = true;
   }
 
   paintPlates() {
@@ -204,6 +226,7 @@ export class CityView {
     }
     this.clearArcs();
     this.clearRings();
+    this.setMarkers([]);
     this.hovered = -1;
     this.outline.visible = false;
   }
@@ -229,6 +252,17 @@ export class CityView {
     } else this.flyTo(this.home.target, this.home.pos);
   }
 
+  getPose() {
+    const p = this.camera.position, t = this.controls.target;
+    return [p.x, p.y, p.z, t.x, t.y, t.z].map((v) => Math.round(v * 100) / 100);
+  }
+  setPose(a, animate = true) {
+    if (!Array.isArray(a) || a.length !== 6 || !a.every(Number.isFinite)) return;
+    const pos = new THREE.Vector3(a[0], a[1], a[2]), target = new THREE.Vector3(a[3], a[4], a[5]);
+    if (animate) this.flyTo(target, pos);
+    else { this.camera.position.copy(pos); this.controls.target.copy(target); this.controls.update(); this.dirty = true; }
+  }
+
   flyTo(target, pos, dur = 700) {
     this.anim = { t0: performance.now(), dur, fromT: this.controls.target.clone(), toT: target.clone(), fromP: this.camera.position.clone(), toP: pos.clone() };
   }
@@ -250,14 +284,16 @@ export class CityView {
 
   // ---------- highlights ----------
   showOutline(x, y, z, w, h, d) {
+    this.dirty = true;
     const e = 0.03;
     this.outline.position.set(x - e, y - e, z - e);
     this.outline.scale.set(w + 2 * e, h + 2 * e, d + 2 * e);
     this.outline.visible = true;
   }
-  hideOutline() { this.outline.visible = false; }
+  hideOutline() { this.dirty = true; this.outline.visible = false; }
 
   setHover(i) {
+    this.dirty = true;
     if (i === this.hovered || !this.buildings) return;
     if (this.hovered >= 0) this.buildings.setColorAt(this.hovered, this.colors[this.hovered]);
     this.hovered = i;
@@ -267,10 +303,13 @@ export class CityView {
 
   // arcs: [{ from: [x,y,z], to: [x,y,z] }]
   setArcs(list) {
+    this.dirty = true;
     this.clearArcs();
     const r = THREE.MathUtils.clamp(this.layout.size * 0.0022, 0.03, 0.22);
-    const mat = new THREE.MeshBasicMaterial({ color: this.theme.arc, transparent: true, opacity: 0.92 });
-    for (const { from, to } of list) {
+    const mats = new Map();
+    const matFor = (c) => { const k = c || 'theme'; if (!mats.has(k)) { const m = new THREE.MeshBasicMaterial({ color: c || this.theme.arc, transparent: true, opacity: 0.92 }); m.userData.fixed = !!c; mats.set(k, m); } return mats.get(k); };
+    for (const { from, to, color } of list) {
+      const mat = matFor(color);
       const a = new THREE.Vector3(...from), b = new THREE.Vector3(...to);
       const lift = Math.max(a.y, b.y) + a.distanceTo(b) * 0.45 + 1;
       const mid = a.clone().lerp(b, 0.5).setY(lift);
@@ -283,6 +322,7 @@ export class CityView {
   }
   // Outlines around package neighbourhoods (monorepos). rects: [{ x, y, z, w, d }]
   setRings(rects) {
+    this.dirty = true;
     this.clearRings();
     if (!rects.length) return;
     const pts = [];
@@ -301,6 +341,49 @@ export class CityView {
     this.rings.geometry.dispose(); this.rings.material.dispose();
     this.rings = null;
   }
+  // Pins: small markers floating above buildings. list: [{ x, y, z, color }]
+  setMarkers(list) {
+    for (const m of this.markers.children) { m.geometry.dispose(); m.material.dispose(); }
+    this.markers.clear();
+    if (!list.length || !this.layout) { this.dirty = true; return; }
+    const r = THREE.MathUtils.clamp(this.layout.size * 0.006, 0.12, 0.6);
+    for (const p of list) {
+      const mat = new THREE.MeshBasicMaterial({ color: p.color || this.theme.outline });
+      mat.userData = {};
+      const pin = new THREE.Mesh(new THREE.ConeGeometry(r, r * 2.4, 4), mat);
+      pin.rotation.x = Math.PI;
+      pin.position.set(p.x, p.y + r * 2.2, p.z);
+      pin.userData.themed = !p.color;
+      this.markers.add(pin);
+    }
+    this.dirty = true;
+  }
+
+  // Screen position (CSS pixels) of the top centre of each visible building.
+  screenPositions() {
+    const out = [];
+    const v = new THREE.Vector3();
+    const w = this.container.clientWidth, h = this.container.clientHeight;
+    this.layout.buildings.forEach((b, i) => {
+      if ((this.visible && !this.visible[i]) || (this.heights && this.heights[i] < 0.01)) return;
+      v.set(b.x + b.w / 2, b.y + b.h, b.z + b.w / 2).project(this.camera);
+      if (v.z > 1 || v.x < -1.1 || v.x > 1.1 || v.y < -1.1 || v.y > 1.1) return;
+      out.push({ i, x: (v.x + 1) / 2 * w, y: (1 - v.y) / 2 * h });
+    });
+    return out;
+  }
+
+  updateLod() {
+    if (!this.lodCuts || this.heights || !this.buildings) return;
+    const ratio = this.camera.position.distanceTo(this.controls.target) / this.layout.size;
+    const level = ratio > 1.05 ? 2 : ratio > 0.65 ? 1 : 0;
+    if (level === this.lod) return;
+    this.lod = level;
+    const cut = this.lodCuts[level];
+    this.lodMask = level ? Uint8Array.from(this.layout.buildings, (b) => (b.h >= cut ? 1 : 0)) : null;
+    this.updateBuildings(true);
+  }
+
   clearArcs() {
     const mats = new Set();
     for (const m of this.arcs.children) { m.geometry.dispose(); mats.add(m.material); }
@@ -349,6 +432,7 @@ export class CityView {
     this.applyLook();
   }
   applyLook() {
+    this.dirty = true;
     this.camera.rotation.set(this.fly.pitch, this.fly.yaw, 0, 'YXZ');
   }
   stepFly(dt) {
@@ -360,19 +444,21 @@ export class CityView {
     if (k.has('a') || k.has('arrowleft')) side -= 1;
     if (k.has('e') || k.has(' ')) up += 1;
     if (k.has('q') || k.has('c')) up -= 1;
-    if (!fwd && !side && !up) return;
+    if (!fwd && !side && !up) return false;
     const sp = f.speed * (k.has('shift') ? 2.5 : 1) * dt;
     const dir = new THREE.Vector3();
     this.camera.getWorldDirection(dir);
     const right = new THREE.Vector3().crossVectors(dir, this.camera.up).normalize();
     this.camera.position.addScaledVector(dir, fwd * sp).addScaledVector(right, side * sp);
     this.camera.position.y = Math.max(0.25, this.camera.position.y + up * sp);
+    return true;
   }
 
   // ---------- frame loop ----------
   resize() {
     const w = this.container.clientWidth, h = this.container.clientHeight;
     if (!w || !h) return;
+    this.dirty = true;
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
@@ -383,8 +469,8 @@ export class CityView {
     requestAnimationFrame(this.loop);
     const dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
-    if (this.onFrame) this.onFrame(now, dt);
-    if (this.fly) this.stepFly(dt);
+    if (this.onFrame && this.onFrame(now, dt)) this.dirty = true;
+    if (this.fly) { if (this.stepFly(dt)) this.dirty = true; }
     else {
       if (this.anim) {
         const a = this.anim;
@@ -392,12 +478,18 @@ export class CityView {
         const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
         this.controls.target.lerpVectors(a.fromT, a.toT, e);
         this.camera.position.lerpVectors(a.fromP, a.toP, e);
-        if (k >= 1) this.anim = null;
+        if (k >= 1) { this.anim = null; if (this.onSettle) this.onSettle(); }
+        this.dirty = true;
       }
-      this.controls.update();
+      if (this.controls.update()) this.dirty = true;
     }
+    // Only draw when something changed: saves battery and keeps big cities smooth.
+    if (!this.dirty) return;
+    this.dirty = false;
+    this.updateLod();
     this.renderer.render(this.scene, this.camera);
   }
+  requestRender() { this.dirty = true; }
 
   snapshot(caption, captionColor) {
     this.renderer.render(this.scene, this.camera);

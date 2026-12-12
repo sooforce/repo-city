@@ -1,8 +1,9 @@
 import { buildTree, layoutCity, languageStats, demoEntries, formatBytes, CATEGORIES, KINDS, PLATE_H } from './layout.js';
 import { CityView, webglOK } from './city.js';
-import { store, UserError, rate, hasToken, loadRepo, loadHistory, historyDepth, loadSnapshots, snapshotCount, loadFile, treeEntries } from './github.js';
+import { store, UserError, rate, hasToken, loadRepo, loadHistory, historyDepth, loadSnapshots, snapshotCount, loadFile, treeEntries, api, getToken, idb } from './github.js';
+import { WORKER_URL } from './config.js';
 import { findImports } from './deps.js';
-import { startHere, findPackages, namePackages, findAlerts, LEVELS, scanImports, scanLimit, scanTargets, folderDeps, checkDependencies, filesUsingVulnerable, riskScores, buildReport, reportHtml } from './analysis.js';
+import { startHere, findPackages, namePackages, findAlerts, LEVELS, scanImports, scanLimit, scanTargets, folderDeps, checkDependencies, filesUsingVulnerable, riskScores, buildReport, reportHtml, osv, scanKey, buildGraph, SCANNABLE, unusedFiles, findCycles } from './analysis.js';
 
 // ================================================================ helpers
 const $ = (id) => document.getElementById(id);
@@ -19,7 +20,7 @@ function el(tag, attrs = {}, ...kids) {
     else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
     else n.setAttribute(k, v === true ? '' : v);
   }
-  for (const c of kids.flat()) if (c != null && c !== false) n.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  for (const c of kids.flat(Infinity)) if (c != null && c !== false) n.append(c instanceof Node ? c : document.createTextNode(String(c)));
   return n;
 }
 function icon(name) {
@@ -36,10 +37,20 @@ function toast(msg, ms = 3200) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { t.hidden = true; }, ms);
 }
-function progress(text) {
+function progress(text, onCancel) {
   const p = $('progress');
   p.hidden = !text;
   if (text) $('progress-text').textContent = text;
+  const c = $('progress-cancel');
+  if (onCancel !== undefined || !text) { c.hidden = !onCancel; c.onclick = onCancel || null; }
+}
+// Screen-reader announcements.
+let announceTimer;
+function announce(text) {
+  const n = $('sr-status');
+  clearTimeout(announceTimer);
+  n.textContent = '';
+  announceTimer = setTimeout(() => { n.textContent = text; }, 60);
 }
 const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? '' : 's'}`;
 const encPath = (p) => p.split('/').map(encodeURIComponent).join('/');
@@ -92,7 +103,104 @@ const state = {
   history: null, historyBusy: false, deps: null, depsId: 0, tl: null, flying: false,
   pkgs: null, alerts: null, stops: [], pkgJson: null, graph: null, scanBusy: false, health: null, healthBusy: false,
   vulnFiles: new Map(), vulnManifests: new Set(), risk: null, tab: 'details', sort: { key: 'size', dir: -1 }, listFilter: '', tour: null,
+  unused: null, cycles: null, pins: new Map(), sharedPins: [], camMoved: false, user: null,
 };
+
+// ================================================================ backend (optional)
+const backend = { url: (WORKER_URL || '').replace(/\/$/, ''), signIn: false, email: false, links: false };
+if (backend.url) {
+  api.proxy = backend.url + '/api/gh';
+  osv.base = backend.url + '/api/osv';
+  fetch(backend.url + '/api/config').then((r) => r.json()).then((c) => {
+    Object.assign(backend, c);
+    renderAccount();
+    if (state.data && !state.selected && !state.tl && state.tab === 'details') renderPanel();
+  }).catch(() => { /* backend unreachable: everything still works directly */ });
+}
+// Coming back from "Sign in with GitHub": the token arrives in the URL fragment.
+function readAuthFragment() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (!h.has('rc_token') && !h.has('rc_auth_error')) return false;
+  if (h.get('rc_token')) { store.set('rc-token', h.get('rc_token')); store.del('rc-user'); setTimeout(() => toast('Signed in with GitHub'), 400); }
+  else setTimeout(() => toast('Sign-in did not finish (' + h.get('rc_auth_error') + '). Please try again.', 5000), 400);
+  history.replaceState(null, '', location.pathname + location.search);
+  return true;
+}
+readAuthFragment();
+// Also handle it when only the #fragment changed (no page reload).
+window.addEventListener('hashchange', () => {
+  if (!readAuthFragment()) return;
+  renderAccount();
+  if (state.data) { loadPins(state.data); if (state.tab === 'details' && !state.selected) renderPanel(); }
+});
+function startSignIn(withPrivate) {
+  const ret = location.href.split('#')[0];
+  location.href = `${backend.url}/auth/login?return=${encodeURIComponent(ret)}${withPrivate ? '&private=1' : ''}`;
+}
+function signOut() {
+  store.del('rc-token'); store.del('rc-user');
+  state.user = null;
+  renderAccount();
+  closeAccountMenu();
+  toast('Signed out');
+  if (state.data && !state.selected && state.tab === 'details') renderPanel();
+}
+async function loadUser() {
+  const token = getToken();
+  if (!token) { state.user = null; return null; }
+  try { const c = JSON.parse(store.get('rc-user') || 'null'); if (c) { state.user = c; return c; } } catch { /* refetch */ }
+  try {
+    const r = await fetch('https://api.github.com/user', { headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json' } });
+    if (!r.ok) return null;
+    const u = await r.json();
+    state.user = { login: u.login, avatar: u.avatar_url };
+    store.set('rc-user', JSON.stringify(state.user));
+    return state.user;
+  } catch { return null; }
+}
+function avatarUrl(a) { try { const u = new URL(a); if (u.protocol === 'https:') u.searchParams.set('s', '48'); return u.toString(); } catch { return ''; } }
+async function renderAccount() {
+  const token = getToken();
+  const u = token ? await loadUser() : null;
+  document.querySelectorAll('.account-btn').forEach((b) => {
+    if (token) {
+      b.hidden = false;
+      b.replaceChildren(u && u.avatar ? el('img', { src: avatarUrl(u.avatar), alt: '', class: 'avatar', width: '20', height: '20' }) : icon('github'), el('span', { class: 'label' }, u ? u.login : 'Signed in'));
+      b.setAttribute('aria-label', u ? `Account: ${u.login}` : 'Account');
+    } else if (backend.signIn) {
+      b.hidden = false;
+      b.replaceChildren(icon('github'), el('span', { class: 'label' }, 'Sign in'));
+      b.setAttribute('aria-label', 'Sign in with GitHub');
+    } else b.hidden = true;
+  });
+  $('signin-section').hidden = !backend.signIn;
+}
+function closeAccountMenu() { $('account-menu').hidden = true; document.querySelectorAll('.account-btn').forEach((b) => b.setAttribute('aria-expanded', 'false')); }
+document.querySelectorAll('.account-btn').forEach((b) => b.addEventListener('click', (e) => {
+  if (!getToken()) { openToken(); return; }
+  const m = $('account-menu');
+  const open = m.hidden;
+  closeAccountMenu();
+  if (!open) return;
+  const r = b.getBoundingClientRect();
+  m.style.top = r.bottom + 6 + 'px';
+  m.style.right = Math.max(8, window.innerWidth - r.right) + 'px';
+  $('account-who').textContent = state.user ? `Signed in as ${state.user.login}` : 'Signed in';
+  m.hidden = false;
+  b.setAttribute('aria-expanded', 'true');
+  e.stopPropagation();
+}));
+document.addEventListener('mousedown', (e) => { if (!$('account-menu').hidden && !$('account-menu').contains(e.target) && !e.target.closest('.account-btn')) closeAccountMenu(); });
+$('account-signout').addEventListener('click', signOut);
+$('account-token').addEventListener('click', () => { closeAccountMenu(); openToken(); });
+
+// ================================================================ remembered settings (per repo)
+const prefKey = (full) => 'rc-view:' + full.toLowerCase();
+function loadPrefs(full) { try { return JSON.parse(store.get(prefKey(full)) || 'null') || {}; } catch { return {}; } }
+function savePrefs() {
+  if (!state.data) return;
+  store.set(prefKey(state.data.full), JSON.stringify({ mode: state.colorMode, hidden: [...state.hidden], tab: state.tab }));
+}
 
 // ================================================================ routing
 function parseRepo(input) {
@@ -113,6 +221,7 @@ function route() {
     showApp(parsed);
   } else showLanding();
 }
+const VIEW_PARAMS = ['file', 'cam', 'mode', 'view'];
 function navigate(parsed) {
   const q = new URLSearchParams({ repo: `${parsed.owner}/${parsed.repo}` });
   if (parsed.ref) q.set('ref', parsed.ref);
@@ -147,6 +256,7 @@ function showApp(parsed) {
     state.view = makeView($('city'), { exportable: true });
     state.view.setNight(state.night);
     bindStage();
+    bindKeyboardNav();
   }
   load(parsed);
 }
@@ -156,13 +266,33 @@ function setLoading(text) {
   $('loading').hidden = !text;
   if (text) $('loading-text').textContent = text;
 }
+let resetTimer;
 function showError(err) {
   setLoading(null);
   $('error').hidden = false;
+  if (!navigator.onLine) err = new UserError("You're offline", 'Repo City needs an internet connection to read GitHub. It will work again once you reconnect.');
   $('error-title').textContent = err.title || 'Something went wrong';
   $('error-text').textContent = err instanceof UserError ? err.message : 'An unexpected error stopped the city from loading. Please try again.';
+  const limited = /rate limit/i.test(err.title || '');
+  const reset = $('error-reset');
+  clearInterval(resetTimer);
+  reset.hidden = !(limited && rate.reset);
+  if (limited && rate.reset) {
+    const tick = () => {
+      const s = Math.max(0, Math.round((rate.reset - Date.now()) / 1000));
+      reset.textContent = s ? `Resets in ${Math.floor(s / 60)} min ${s % 60} s` : 'You can try again now.';
+      if (!s) clearInterval(resetTimer);
+    };
+    tick(); resetTimer = setInterval(tick, 1000);
+  }
+  $('error-signin').hidden = !(backend.signIn && !getToken());
+  $('error-token').hidden = backend.signIn && !getToken();
   if (!(err instanceof UserError)) console.error(err);
 }
+$('error-retry').addEventListener('click', () => { if (state.parsed) load(state.parsed, true); });
+$('error-signin').addEventListener('click', () => startSignIn(false));
+window.addEventListener('offline', () => toast("You're offline. Things already loaded keep working.", 5000));
+window.addEventListener('online', () => toast('Back online'));
 
 async function load(parsed, force = false) {
   const id = ++state.loadId;
@@ -179,6 +309,7 @@ async function load(parsed, force = false) {
   state.selected = null; state.history = null; state.deps = null; state.data = null;
   state.pkgs = null; state.alerts = null; state.stops = []; state.pkgJson = null; state.graph = null; state.health = null;
   state.vulnFiles = new Map(); state.vulnManifests = new Set(); state.risk = null;
+  state.unused = null; state.cycles = null; state.pins = new Map(); state.sharedPins = []; state.camMoved = false;
   closeResults();
   setLoading(`Reading ${parsed.owner}/${parsed.repo}…`);
   try {
@@ -202,20 +333,31 @@ async function load(parsed, force = false) {
     $('repo-name').href = info.html_url;
     $('repo-ref').textContent = r.ref;
     document.title = `${info.full_name} · Repo City`;
-    state.view.renderer.domElement.setAttribute('aria-label', `${info.full_name} drawn as a 3D city with ${plural(root.count, 'file')}`);
+    state.view.renderer.domElement.setAttribute('aria-label', `${info.full_name} drawn as a 3D city with ${plural(root.count, 'file')}. Use the arrow keys to move between buildings.`);
     state.view.setCity(layout);
     state.pkgs = findPackages(state.data);
     state.alerts = findAlerts(state.data);
     state.stops = startHere(state.data, null, null);
     $('opt-package').disabled = !state.pkgs.list.length;
-    if (!['lang', 'kind', 'alerts'].includes(state.colorMode) && !(state.colorMode === 'package' && state.pkgs.list.length)) setColorMode('lang');
+    // Restore this repo's remembered settings (cheap colour modes only; others need extra requests).
+    const prefs = loadPrefs(info.full_name);
+    const cheap = (m) => ['lang', 'kind', 'alerts'].includes(m) || (m === 'package' && state.pkgs.list.length);
+    setColorMode(cheap(prefs.mode) ? prefs.mode : cheap(state.colorMode) ? state.colorMode : 'lang');
+    state.hidden = new Set(Array.isArray(prefs.hidden) ? prefs.hidden.filter((k) => KINDS.some((x) => x.id === k)) : []);
+    filterPop.querySelectorAll('input[data-kind]').forEach((c) => { c.checked = !state.hidden.has(c.dataset.kind); });
+    if (prefs.tab === 'files' || prefs.tab === 'details') state.tab = prefs.tab;
+    for (const id of ['details', 'files']) { $('tab-' + id).setAttribute('aria-selected', String(id === state.tab)); $('tab-' + id).tabIndex = id === state.tab ? 0 : -1; }
+    state.view.onSettle = () => { state.camMoved = true; syncUrl(); };
+    loadPins(state.data);
     applyColors();
     applyFilters();
     applyRings();
     renderStats();
     renderPanel();
     setLoading(null);
+    announce(`${info.full_name} loaded: ${plural(root.count, 'file')} in ${plural(root.folderCount, 'folder')}.`);
     enrich(state.data);
+    applyLinkedView(new URLSearchParams(location.search), state.data);
     if (r.tree.truncated) toast('Very large repo: GitHub sent only part of the file list, so some files are missing.', 5000);
   } catch (err) {
     if (id === state.loadId) showError(err);
@@ -236,6 +378,8 @@ function fileColor(f, mode = state.colorMode) {
   if (mode === 'package') { const p = state.pkgs && state.pkgs.ofFile.get(f.path); return p ? PKG_COLORS[p.index % PKG_COLORS.length] : neutral(); }
   if (mode === 'alerts') { const l = state.alerts && state.alerts.ofFile.get(f.path); return l ? LEVELS[l].color : neutral(); }
   if (mode === 'vulns') return state.vulnFiles.has(f.path) ? '#F0533A' : state.vulnManifests.has(f.path) ? '#E3B341' : neutral();
+  if (mode === 'unused') return state.unusedSet && state.unusedSet.has(f.path) ? '#D98C5F' : neutral();
+  if (mode === 'cycles') return state.cycles && state.cycles.files.has(f.path) ? '#F0533A' : neutral();
   if (mode === 'activity' || mode === 'age') {
     const h = state.history && state.history.per.get(f.path);
     if (!h) return neutral();
@@ -252,6 +396,35 @@ function applyColors() {
 function setColorMode(m) {
   state.colorMode = m;
   $('color-mode').value = m;
+  if (state.view && state.data && !state.tl) {
+    if (m === 'cycles') drawCycleArcs();
+    else if (!state.deps) state.view.clearArcs();
+  }
+}
+const MODES = new Set(['lang', 'kind', 'activity', 'age', 'risk', 'package', 'alerts', 'vulns', 'unused', 'cycles']);
+// Switch colour mode, loading whatever data the mode needs first. Returns false if it could not.
+async function switchMode(m) {
+  if (!MODES.has(m) || !state.data) return false;
+  const prev = state.colorMode;
+  if (m === 'package' && !(state.pkgs && state.pkgs.list.length)) return false;
+  if ((m === 'activity' || m === 'age' || m === 'risk') && !state.history) {
+    $('color-mode').value = prev;
+    if (!(await ensureHistory())) { setColorMode(prev); return false; }
+  }
+  if (m === 'vulns') {
+    $('color-mode').value = prev;
+    if (!((await ensureHealth()) && (await ensureScan()))) { setColorMode(prev); return false; }
+  }
+  if ((m === 'unused' || m === 'cycles') && !state.graph) {
+    $('color-mode').value = prev;
+    if (!(await ensureScan())) { setColorMode(prev); return false; }
+  }
+  setColorMode(m);
+  applyColors();
+  savePrefs();
+  syncUrl();
+  announce('Colouring buildings by ' + $('color-mode').selectedOptions[0].textContent.toLowerCase());
+  return true;
 }
 function isHidden(f) { return state.hidden.has(KINDS[f.kind].id); }
 function applyFilters() {
@@ -263,24 +436,11 @@ function applyFilters() {
   $('filter-count').textContent = n;
   if (state.selected && state.selected.kind === 'file' && isHidden(state.data.files[state.selected.index])) clearSelection();
   if (state.deps) drawArcs();
+  else if (state.colorMode === 'cycles') drawCycleArcs();
 }
 
 $('color-mode').addEventListener('change', async (e) => {
-  const m = e.target.value;
-  const prev = state.colorMode;
-  if ((m === 'activity' || m === 'age' || m === 'risk') && !state.history) {
-    $('color-mode').value = prev;
-    const ok = await ensureHistory();
-    if (!ok) { setColorMode(prev); return; }
-  }
-  if (m === 'vulns') {
-    $('color-mode').value = prev;
-    const ok = (await ensureHealth()) && (await ensureScan());
-    if (!ok) { setColorMode(prev); return; }
-  }
-  setColorMode(m);
-  applyColors();
-  renderPanel();
+  if (await switchMode(e.target.value)) renderPanel();
 });
 
 const filterBtn = $('filter-btn'), filterPop = $('filter-pop');
@@ -288,6 +448,7 @@ $('filter-list').replaceChildren(...KINDS.map((k) => el('label', { class: 'check
   el('input', { type: 'checkbox', checked: true, 'data-kind': k.id, onchange: (e) => {
     if (e.target.checked) state.hidden.delete(k.id); else state.hidden.add(k.id);
     applyFilters();
+    savePrefs();
   } }),
   el('i', { class: 'swatch', style: `background:${k.color}` }), k.name)));
 filterBtn.addEventListener('click', () => {
@@ -423,9 +584,14 @@ function historySection() {
 
 function badgeSection() {
   const base = location.origin + location.pathname.replace(/index\.html$/, '');
-  const md = `[![View as a city](${base}badge.svg)](${base}?repo=${state.data.full})`;
+  const full = state.data.full;
+  const live = backend.url && !state.data.info.private;
+  const img = live ? `${backend.url}/badge/${full}.svg` : `${base}badge.svg`;
+  const href = live ? `${backend.url}/r/${full}` : `${base}?repo=${full}`;
+  const md = `[![View as a city](${img})](${href})`;
   return el('div', { class: 'section' }, kicker('README badge'),
-    el('img', { src: 'badge.svg', alt: 'View as a city badge', width: '150', height: '20', class: 'badge-img' }),
+    live ? el('p', { class: 'hint' }, 'A live badge: it shows the file count and any risky files, and updates on its own.') : null,
+    el('img', { src: live ? img : 'badge.svg', alt: 'Repo City badge', height: '20', class: 'badge-img' }),
     el('code', { class: 'snippet' }, md),
     el('button', { type: 'button', class: 'btn wide', onclick: () => copy(md, 'Badge markdown copied') }, icon('copy'), 'Copy markdown'));
 }
@@ -455,6 +621,7 @@ function renderPanel() {
 function setTab(t) {
   if (state.tab !== t) $('panel').scrollTop = 0;
   state.tab = t;
+  savePrefs();
   for (const id of ['details', 'files']) {
     const b = $('tab-' + id);
     b.setAttribute('aria-selected', String(id === t));
@@ -484,6 +651,9 @@ function renderSummary() {
         stat('Total size', formatBytes(d.root.size)),
         d.root.largest ? stat('Largest file', d.root.largest.name, () => selectFile(d.indexOf.get(d.root.largest), true)) : null),
       el('p', { class: 'hint' }, 'Click a building to inspect a file, or a plate to inspect a folder.')),
+    d.tree.truncated ? el('div', { class: 'alert alert-medium' }, el('div', { class: 'alert-head' }, el('span', { class: 'level' }, 'Partial'), 'Very large repo'),
+      el('p', { class: 'hint' }, `GitHub returned only part of the file list, so this city shows ${d.root.count.toLocaleString()} files. Pick a branch or a smaller repo for the full picture.`)) : null,
+    state.pins.size || state.sharedPins.length ? [divider(), pinsSection()] : null,
     divider(), startSection(),
     state.pkgs && state.pkgs.list.length ? [divider(), packagesSection()] : null,
     divider(), alertsSection(),
@@ -492,7 +662,9 @@ function renderSummary() {
     state.risk && state.risk.top.length ? [divider(), riskSection()] : null,
     divider(), healthSection(),
     divider(), scanSection(),
+    state.graph ? [divider(), codeHealthSection()] : null,
     divider(), reportSection(),
+    backend.email && !d.info.private ? [divider(), watchSection()] : null,
     divider(), badgeSection(),
     divider(), cacheNote());
 }
@@ -562,6 +734,26 @@ function healthSection() {
     H.vulnerable.some((v) => !v.exact) ? el('p', { class: 'hint' }, '"Range" means the lowest version the manifest allows; the installed version may already be fixed.') : null,
     H.vulnerable.length && state.colorMode !== 'vulns' ? el('button', { type: 'button', class: 'btn wide', disabled: state.scanBusy, onclick: async () => { if (await ensureScan()) { setColorMode('vulns'); applyColors(); renderPanel(); } } }, icon('shield'), 'Light up files that use them') : null);
 }
+function codeHealthSection() {
+  const d = state.data, U = state.unused || [], C = state.cycles;
+  const fileBtn = (p, label) => el('button', { type: 'button', class: 'link', title: p, onclick: () => selectFile(d.byPath.get(p), true) }, label || p.split('/').pop());
+  return el('div', { class: 'section' }, kicker('Code health'),
+    el('div', { class: 'sub-head' }, el('strong', {}, 'Possibly unused files'), el('span', { class: 'mono muted' }, String(U.length))),
+    U.length ? [el('p', { class: 'hint' }, 'Nothing in the repo imports these. Check before deleting: frameworks and build tools sometimes load files by name.'),
+      el('ul', { class: 'dep-list' }, U.slice(0, 8).map((p) => el('li', {}, fileBtn(p, p)))),
+      U.length > 8 ? el('p', { class: 'hint' }, `…and ${U.length - 8} more`) : null,
+      state.colorMode !== 'unused' ? el('button', { type: 'button', class: 'btn wide', onclick: async () => { if (await switchMode('unused')) renderPanel(); } }, icon('palette'), 'Show unused files on the map') : null]
+      : el('p', { class: 'hint ok' }, icon('check'), 'Every scanned file is imported somewhere.'),
+    el('div', { class: 'sub-head' }, el('strong', {}, 'Import cycles'), el('span', { class: 'mono muted' }, String(C ? C.groups.length : 0))),
+    C && C.groups.length ? [el('p', { class: 'hint' }, 'Files that import each other in a loop. Cycles make code harder to change and can break at startup.'),
+      el('ul', { class: 'cycle-list' }, C.groups.slice(0, 5).map((g) => el('li', {},
+        g.chain.map((p, k) => [k ? el('span', { class: 'muted' }, ' → ') : null, fileBtn(p)]),
+        g.files.length > g.chain.length - 1 ? el('span', { class: 'muted' }, ` (${g.files.length} files involved)`) : null))),
+      C.groups.length > 5 ? el('p', { class: 'hint' }, `…and ${C.groups.length - 5} more`) : null,
+      state.colorMode !== 'cycles' ? el('button', { type: 'button', class: 'btn wide', onclick: async () => { if (await switchMode('cycles')) renderPanel(); } }, icon('alert'), 'Show cycles on the map') : null]
+      : el('p', { class: 'hint ok' }, icon('check'), 'No circular imports found.'));
+}
+
 function scanSection() {
   const G = state.graph, d = state.data;
   if (!G) {
@@ -645,7 +837,12 @@ function renderFile(f) {
         state.history ? stat('Recent edits', h ? plural(h.edits, 'edit') : 'None') : null,
         state.history ? stat('Last change', h ? fmtDate(h.last) : 'Before ' + fmtDate(state.history.oldest)) : null,
         risk != null ? stat('Risk', String(Math.round(risk * 100))) : null),
-      el('a', { class: 'btn wide', href: `https://github.com/${d.owner}/${d.repo}/blob/${encPath(d.ref)}/${encPath(f.path)}`, target: '_blank', rel: 'noopener' }, icon('ext'), 'Open on GitHub'),
+      state.unusedSet && state.unusedSet.has(f.path) ? el('div', { class: 'alert alert-low' }, el('div', { class: 'alert-head' }, el('span', { class: 'level' }, 'Unused?'), 'Nothing in the repo imports this file')) : null,
+      state.cycles && state.cycles.files.has(f.path) ? el('div', { class: 'alert alert-medium' }, el('div', { class: 'alert-head' }, el('span', { class: 'level' }, 'Cycle'), 'Part of a circular import')) : null,
+      el('div', { class: 'btn-row' },
+        el('a', { class: 'btn', href: `https://github.com/${d.owner}/${d.repo}/blob/${encPath(d.ref)}/${encPath(f.path)}`, target: '_blank', rel: 'noopener' }, icon('ext'), 'Open on GitHub'),
+        el('button', { type: 'button', class: 'btn' + (state.pins.has(f.path) ? ' btn-on' : ''), 'aria-pressed': String(state.pins.has(f.path)), onclick: () => togglePin(f.path) }, icon('pin'), state.pins.has(f.path) ? 'Pinned' : 'Pin')),
+      state.pins.has(f.path) ? noteEditor(f.path) : null,
       f.dir.path ? el('button', { type: 'button', class: 'btn wide', onclick: () => selectDir(f.dir, true) }, icon('folder'), 'Show its folder') : null),
     divider(), depsSection(f),
     users ? [divider(), el('div', { class: 'section' }, kicker('Used by', el('span', { class: 'mono muted' }, String(users.length))),
@@ -706,11 +903,15 @@ function selectFile(i, fly) {
   if (isHidden(f)) { state.hidden.delete(KINDS[f.kind].id); filterPop.querySelector(`[data-kind="${KINDS[f.kind].id}"]`).checked = true; applyFilters(); }
   const b = d.layout.buildings[i];
   state.selected = { kind: 'file', index: i };
+  v.keep = i;
   v.showOutline(b.x, b.y, b.z, b.w, b.h, b.w);
   if (fly) v.focusBox(b.x, b.y, b.z, b.w, b.h, b.w);
   if (!state.deps || state.deps.path !== f.path) { state.deps = null; v.clearArcs(); readImports(f); }
   else drawArcs();
   renderPanel();
+  const n = f.dir.files.length;
+  announce(`${f.name}, ${CATEGORIES[f.cat].name}, ${formatBytes(f.size)}, in ${f.dir.path ? f.dir.path + '/' : 'the repo root'}${n > 1 ? `, ${f.rank} of ${n} by size` : ''}.${state.pins.has(f.path) ? ' Pinned.' : ''}`);
+  syncUrl();
 }
 function selectDir(dir, fly) {
   const d = state.data, v = state.view;
@@ -722,11 +923,16 @@ function selectDir(dir, fly) {
   v.showOutline(p.x, p.y, p.z, p.w, PLATE_H, p.d);
   if (fly) v.focusBox(p.x, p.y, p.z, p.w, PLATE_H, p.d);
   renderPanel();
+  announce(`Folder ${dir.path}/, ${plural(dir.count, 'file')}, ${formatBytes(dir.size)}.`);
+  syncUrl();
 }
 function clearSelection() {
+  const had = !!state.selected;
   state.selected = null; state.deps = null;
-  if (state.view) { state.view.hideOutline(); state.view.clearArcs(); }
+  if (state.view) { state.view.hideOutline(); state.view.clearArcs(); state.view.keep = -1; if (state.colorMode === 'cycles') drawCycleArcs(); }
   renderPanel();
+  if (had) announce('Selection cleared. Showing the repository overview.');
+  syncUrl();
 }
 
 const READABLE = new Set(['TypeScript', 'JavaScript', 'Python', 'Go', 'Rust', 'Java / Kotlin', 'C / C++', 'Other code', 'HTML', 'Styles', 'Docs']);
@@ -754,7 +960,7 @@ async function readImports(f) {
 
 function drawArcs() {
   const d = state.data, dp = state.deps;
-  if (!d || !dp || !dp.targets.length) { state.view.clearArcs(); return; }
+  if (!d || !dp || !dp.targets.length) { if (state.colorMode === 'cycles') drawCycleArcs(); else state.view.clearArcs(); return; }
   const src = d.layout.buildings[d.byPath.get(dp.path)];
   const top = (b) => [b.x + b.w / 2, b.y + b.h, b.z + b.w / 2];
   const arcs = [];
@@ -807,14 +1013,19 @@ async function ensureScan() {
   if (!scanLimit(d.info)) { toast('Add a GitHub token to scan a private repo.'); return false; }
   state.scanBusy = true;
   renderPanel();
-  progress('Scanning imports…');
+  progress('Scanning imports…', () => scanJob && scanJob.cancel());
   try {
-    const g = await scanImports(d, (done, total) => progress(`Reading file ${done.toLocaleString()} of ${total.toLocaleString()}`));
+    const g = await scanInBackground(d, (done, total) => progress(`Reading file ${done.toLocaleString()} of ${total.toLocaleString()}`));
     if (state.data !== d) return false;
     state.graph = g;
     if (state.health) state.vulnFiles = filesUsingVulnerable(g, state.health.vulnerable);
+    state.unused = unusedFiles(d, g, state.stops, state.pkgs);
+    state.unusedSet = new Set(state.unused);
+    state.cycles = findCycles(g);
+    announce(`Import scan finished: ${plural(state.unused.length, 'possibly unused file')}, ${plural(state.cycles.groups.length, 'import cycle')}.`);
     return true;
   } catch (err) {
+    if (err.name === 'AbortError') { toast('Scan stopped'); return false; }
     toast(err instanceof UserError ? `${err.title}. ${err.message}` : 'Could not scan the imports.', 6000);
     if (!(err instanceof UserError)) console.error(err);
     return false;
@@ -823,6 +1034,41 @@ async function ensureScan() {
     progress(null);
     if (state.data === d) { renderPanel(); if (state.colorMode === 'vulns') applyColors(); }
   }
+}
+
+// Runs the import scan in a Web Worker so the page never freezes; the Cancel button stops it.
+let scanJob = null;
+async function scanInBackground(d, onProgress) {
+  const key = scanKey(d);
+  const hit = await idb.get(key);
+  if (hit) return buildGraph(d, hit.files, hit.scanned, hit.total);
+  const targets = scanTargets(d);
+  const total = d.files.filter((f) => SCANNABLE.has(CATEGORIES[f.cat].name)).length;
+  let w;
+  try { w = new Worker(new URL('./scan-worker.js', import.meta.url), { type: 'module' }); }
+  catch { return scanImports(d, onProgress); }
+  return new Promise((resolve, reject) => {
+    const finish = () => { w.terminate(); scanJob = null; };
+    scanJob = { cancel: () => { finish(); const e = new Error('Scan stopped'); e.name = 'AbortError'; reject(e); } };
+    w.onmessage = (e) => {
+      if (e.data.type === 'progress') onProgress(e.data.done, e.data.total);
+      else if (e.data.type === 'done') {
+        finish();
+        idb.set(key, { files: e.data.files, scanned: targets.length, total });
+        resolve(buildGraph(d, e.data.files, targets.length, total));
+      }
+    };
+    w.onerror = () => { finish(); scanImports(d, onProgress).then(resolve, reject); };
+    w.postMessage({ paths: targets.map((f) => f.path), fileSet: [...d.fileSet], dirSet: [...d.dirSet], goModule: d.goModule || null,
+      repo: d.full, sha: d.sha, isPrivate: !!d.info.private, token: getToken(), apiBase: api.base });
+  });
+}
+
+function drawCycleArcs() {
+  const d = state.data, C = state.cycles;
+  if (!d || !C || state.deps) return;
+  const top = (b) => [b.x + b.w / 2, b.y + b.h, b.z + b.w / 2];
+  state.view.setArcs(C.edges.slice(0, 400).map(([a, b]) => ({ from: top(d.layout.buildings[d.byPath.get(a)]), to: top(d.layout.buildings[d.byPath.get(b)]), color: '#F0533A' })));
 }
 
 async function ensureHealth() {
@@ -944,6 +1190,7 @@ async function exportReport(kind) {
   const md = buildReport({
     data: d, history: state.history, risk: state.risk || { top: [] }, alerts: state.alerts, deps: state.health, graph: state.graph,
     pkgs: state.pkgs, stops: state.stops, langs: d.langs, siteUrl: location.origin + location.pathname.replace(/index\.html$/, ''),
+    unused: state.unused, cycles: state.cycles,
   });
   const name = `${d.owner}-${d.repo}-report`;
   if (kind === 'md') {
@@ -1082,6 +1329,7 @@ function stopTimelapse() {
   applyColors();
   applyFilters();
   applyRings();
+  drawMarkers();
   renderPanel();
 }
 $('tl-btn').addEventListener('click', () => (state.tl ? stopTimelapse() : startTimelapse()));
@@ -1313,13 +1561,42 @@ async function copy(text, done) {
   catch { toast(text, 8000); }
 }
 $('share-btn').addEventListener('click', async () => {
-  const url = location.href;
-  const title = state.data ? `${state.data.full} as a city` : 'Repo City';
+  const d = state.data;
+  syncUrl(true);
+  let url = location.href;
+  // With the backend, public repos get a short link with a picture of this exact view.
+  if (d && backend.url && backend.links && !d.info.private) {
+    const btn = $('share-btn');
+    btn.disabled = true;
+    try {
+      const sel = state.selected && state.selected.kind === 'file' ? d.files[state.selected.index].path : null;
+      const body = { repo: d.full, ref: state.parsed && state.parsed.ref, file: sel, cam: state.view.getPose(), mode: state.colorMode,
+        pins: [...state.pins].map(([path, p]) => ({ path, note: p.note })), image: previewPng() };
+      const r = await fetch(backend.url + '/api/links', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (r.ok) url = (await r.json()).url;
+    } catch { /* fall back to the long link */ }
+    btn.disabled = false;
+  }
+  const title = d ? `${d.full} as a city` : 'Repo City';
   if (navigator.share && window.matchMedia('(pointer: coarse)').matches) {
     try { await navigator.share({ title, url }); return; } catch (e) { if (e.name === 'AbortError') return; }
   }
   copy(url, 'Link copied');
 });
+// A 1200×630 picture of the current view, for link previews.
+function previewPng() {
+  const src = state.view.snapshot('', 'transparent');
+  const make = (W, H) => {
+    const c = document.createElement('canvas'); c.width = W; c.height = H;
+    const g = c.getContext('2d');
+    const s = Math.max(W / src.width, H / src.height);
+    g.drawImage(src, (W - src.width * s) / 2, (H - src.height * s) / 2, src.width * s, src.height * s);
+    return c.toDataURL('image/png');
+  };
+  let png = make(1200, 630);
+  if (png.length > 1150000) png = make(900, 473);
+  return png.length > 1150000 ? null : png;
+}
 $('export-btn').addEventListener('click', () => {
   if (!state.data) return;
   const dark = state.night || currentTheme() === 'dark';
@@ -1364,12 +1641,191 @@ $('token-save').addEventListener('click', () => {
   const v = $('token-input').value.trim();
   if (!v) { $('token-status').textContent = 'Paste a token first.'; return; }
   store.set('rc-token', v);
+  store.del('rc-user');
   closeToken();
   toast('Token saved on this device');
+  renderAccount();
   if (!$('app').hidden && !$('error').hidden) route();
   else if (state.data && !state.selected) renderPanel();
 });
-$('token-remove').addEventListener('click', () => { store.del('rc-token'); closeToken(); toast('Token removed'); if (state.data && !state.selected) renderPanel(); });
+$('token-remove').addEventListener('click', () => { store.del('rc-token'); store.del('rc-user'); closeToken(); toast('Token removed'); renderAccount(); if (state.data && !state.selected) renderPanel(); });
+$('signin-btn').addEventListener('click', () => startSignIn($('signin-private').checked));
+
+// ================================================================ deep links
+let syncTimer = null;
+// Keep the address bar in step with what's on screen, so any URL can be shared or bookmarked.
+function syncUrl(now) {
+  clearTimeout(syncTimer);
+  const run = () => {
+    const d = state.data;
+    if (!d || $('app').hidden) return;
+    const q = new URLSearchParams();
+    q.set('repo', d.full);
+    if (state.parsed && state.parsed.ref) q.set('ref', state.parsed.ref);
+    const sel = state.selected && state.selected.kind === 'file' ? d.files[state.selected.index].path : null;
+    if (sel) q.set('file', sel);
+    if (state.colorMode !== 'lang') q.set('mode', state.colorMode);
+    if (state.camMoved && !state.flying && !state.tl) q.set('cam', state.view.getPose().join(','));
+    const next = '?' + q.toString().replace(/%2F/g, '/').replace(/%2C/g, ',');
+    if (next !== location.search) history.replaceState(null, '', next);
+  };
+  if (now) run(); else syncTimer = setTimeout(run, 350);
+}
+// Apply ?file=, ?cam=, ?mode= and ?view= (a saved view from a short link).
+async function applyLinkedView(p, d) {
+  let v = null;
+  if (p.get('view') && backend.url) {
+    try { const r = await fetch(`${backend.url}/api/links/${encodeURIComponent(p.get('view'))}`); if (r.ok) v = await r.json(); } catch { /* ignore */ }
+  }
+  if (state.data !== d) return;
+  const mode = (v && v.mode) || p.get('mode');
+  const file = (v && v.file) || p.get('file');
+  const camStr = p.get('cam');
+  const cam = (v && v.cam) || (camStr ? camStr.split(',').map(Number) : null);
+  if (v && v.pins && v.pins.length) { state.sharedPins = v.pins.filter((x) => d.byPath.has(x.path)); drawMarkers(); }
+  if (mode && mode !== state.colorMode) await switchMode(mode);
+  if (state.data !== d) return;
+  if (file && d.byPath.has(file)) selectFile(d.byPath.get(file), !cam);
+  if (cam && cam.length === 6 && cam.every(Number.isFinite)) { state.view.setPose(cam, true); state.camMoved = true; }
+  if (v) { renderPanel(); toast(state.sharedPins.length ? `Opened a shared view with ${plural(state.sharedPins.length, 'pin')}` : 'Opened a shared view'); }
+  syncUrl();
+}
+
+// ================================================================ pins + notes
+const pinKey = (full) => 'rc-pins:' + full.toLowerCase();
+const canSyncPins = () => !!(backend.url && getToken());
+function loadPins(d) {
+  try { state.pins = new Map((JSON.parse(store.get(pinKey(d.full)) || '[]')).map((p) => [p.path, { note: p.note || '', t: p.t || 0 }])); }
+  catch { state.pins = new Map(); }
+  drawMarkers();
+  if (canSyncPins()) {
+    fetch(`${backend.url}/api/pins/${d.full}`, { headers: { Authorization: 'Bearer ' + getToken() } }).then((r) => (r.ok ? r.json() : null)).then((j) => {
+      if (!j || state.data !== d) return;
+      let changed = false;
+      for (const p of j.pins || []) {
+        const mine = state.pins.get(p.path);
+        if (!mine || (p.t || 0) > (mine.t || 0)) { state.pins.set(p.path, { note: p.note || '', t: p.t || 0 }); changed = true; }
+      }
+      if (changed) { savePins(false); drawMarkers(); if (state.tab === 'details') renderPanel(); }
+      if (state.pins.size > (j.pins || []).length) pushPins();
+    }).catch(() => {});
+  }
+}
+let pinTimer = null;
+function pushPins() {
+  const d = state.data;
+  if (!d || !canSyncPins()) return;
+  clearTimeout(pinTimer);
+  pinTimer = setTimeout(() => {
+    fetch(`${backend.url}/api/pins/${d.full}`, { method: 'PUT', headers: { Authorization: 'Bearer ' + getToken(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pins: [...state.pins].map(([path, p]) => ({ path, note: p.note, t: p.t })) }) }).catch(() => {});
+  }, 800);
+}
+function savePins(push = true) {
+  const d = state.data;
+  if (!d) return;
+  store.set(pinKey(d.full), JSON.stringify([...state.pins].map(([path, p]) => ({ path, note: p.note, t: p.t }))));
+  if (push) pushPins();
+}
+function togglePin(path) {
+  if (state.pins.has(path)) state.pins.delete(path);
+  else state.pins.set(path, { note: '', t: Date.now() });
+  savePins();
+  drawMarkers();
+  renderPanel();
+  announce(state.pins.has(path) ? 'Pinned. You can add a note.' : 'Unpinned.');
+  if (state.pins.has(path)) setTimeout(() => { const t = pbody().querySelector('.note-input'); if (t) t.focus(); }, 30);
+}
+function noteEditor(path) {
+  const t = el('textarea', { class: 'text-input note-input', rows: '3', placeholder: 'Add a note (only you see it, unless you share a link)', 'aria-label': 'Note for this file', maxlength: '2000' });
+  t.value = state.pins.get(path).note || '';
+  let timer;
+  t.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { const p = state.pins.get(path); if (!p) return; p.note = t.value; p.t = Date.now(); savePins(); }, 400);
+  });
+  return t;
+}
+const PIN_COLOR = '#F5C542', SHARED_PIN_COLOR = '#C084FC';
+function drawMarkers() {
+  const d = state.data;
+  if (!d || !state.view || state.tl) return;
+  const at = (path, color) => { const i = d.byPath.get(path); if (i == null) return null; const b = d.layout.buildings[i]; return { x: b.x + b.w / 2, y: b.y + b.h, z: b.z + b.w / 2, color }; };
+  state.view.setMarkers([...[...state.pins.keys()].map((p) => at(p, PIN_COLOR)), ...state.sharedPins.filter((p) => !state.pins.has(p.path)).map((p) => at(p.path, SHARED_PIN_COLOR))].filter(Boolean));
+}
+function pinsSection() {
+  const d = state.data;
+  const row = (p, note, shared) => el('li', {}, el('button', { type: 'button', class: 'pin-row', onclick: () => selectFile(d.byPath.get(p), true) },
+    el('i', { class: 'swatch', style: `background:${shared ? SHARED_PIN_COLOR : PIN_COLOR}` }),
+    el('span', { class: 'pin-text' }, el('span', { class: 'mono' }, p), note ? el('span', { class: 'pin-note' }, note) : null)));
+  const mine = [...state.pins].filter(([p]) => d.byPath.has(p));
+  const shared = state.sharedPins.filter((p) => !state.pins.has(p.path));
+  return el('div', { class: 'section' },
+    kicker('Pins', el('span', { class: 'mono muted' }, String(mine.length + shared.length))),
+    mine.length ? el('ul', { class: 'pin-list' }, mine.map(([p, x]) => row(p, x.note, false))) : null,
+    shared.length ? [el('p', { class: 'hint' }, 'Pins from the link you opened:'), el('ul', { class: 'pin-list' }, shared.map((x) => row(x.path, x.note, true))),
+      el('button', { type: 'button', class: 'btn wide', onclick: () => { for (const x of shared) state.pins.set(x.path, { note: x.note || '', t: Date.now() }); savePins(); drawMarkers(); renderPanel(); toast('Added to your pins'); } }, icon('pin'), 'Keep these pins')] : null,
+    el('p', { class: 'hint' }, canSyncPins() ? 'Synced to your GitHub account.' : backend.signIn ? 'Saved in this browser. Sign in to sync them across devices.' : 'Saved in this browser.'));
+}
+
+// ================================================================ watch (email)
+function watchSection() {
+  const d = state.data;
+  const input = el('input', { type: 'email', class: 'text-input', placeholder: 'you@example.com', 'aria-label': 'Email address', autocomplete: 'email' });
+  const status = el('p', { class: 'hint', role: 'status' }, 'Get an email when new risky files or vulnerable dependencies show up. Checked weekly; unsubscribe any time.');
+  const btn = el('button', { type: 'button', class: 'btn', onclick: async () => {
+    if (!input.value.trim()) { input.focus(); return; }
+    btn.disabled = true;
+    try {
+      const r = await fetch(backend.url + '/api/watch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repo: d.full, email: input.value.trim() }) });
+      const j = await r.json().catch(() => ({}));
+      status.textContent = r.ok ? 'Check your inbox and click the link to confirm.' : (j.error || 'Could not start watching. Try again later.');
+      if (r.ok) input.value = '';
+    } catch { status.textContent = 'Could not reach the server. Try again later.'; }
+    btn.disabled = false;
+  } }, icon('mail'), 'Watch');
+  return el('div', { class: 'section' }, kicker('Watch this repo'), status, el('div', { class: 'watch-row' }, input, btn));
+}
+
+// ================================================================ keyboard navigation between buildings
+function moveSelection(dx, dy) {
+  const d = state.data, v = state.view;
+  if (!d || state.tl || state.flying) return;
+  const pts = v.screenPositions();
+  if (!pts.length) return;
+  const w = v.container.clientWidth, h = v.container.clientHeight;
+  const cur = state.selected && state.selected.kind === 'file' ? pts.find((p) => p.i === state.selected.index) : null;
+  if (!cur) {
+    const best = pts.reduce((a, p) => (Math.hypot(p.x - w / 2, p.y - h / 2) < Math.hypot(a.x - w / 2, a.y - h / 2) ? p : a));
+    selectFile(best.i, false); return;
+  }
+  let best = null, bestScore = Infinity;
+  for (const p of pts) {
+    if (p.i === cur.i) continue;
+    const vx = p.x - cur.x, vy = p.y - cur.y, dist = Math.hypot(vx, vy);
+    if (dist < 2) continue;
+    const along = (vx * dx + vy * dy) / dist;
+    if (along < 0.5) continue;               // within ~60° of the arrow direction
+    const score = dist * (2 - along);
+    if (score < bestScore) { bestScore = score; best = p; }
+  }
+  if (best) selectFile(best.i, false);
+  else announce('No building further that way.');
+}
+function bindKeyboardNav() {
+  const cv = state.view.renderer.domElement;
+  cv.addEventListener('keydown', (e) => {
+    if (state.flying || state.tour || state.tl) return;
+    const dirs = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    if (dirs[e.key]) { e.preventDefault(); moveSelection(...dirs[e.key]); }
+    else if (e.key === 'Enter' && state.selected && state.selected.kind === 'file') {
+      e.preventDefault(); const b = state.data.layout.buildings[state.selected.index]; state.view.focusBox(b.x, b.y, b.z, b.w, b.h, b.w);
+    } else if (e.key === 'Home') { e.preventDefault(); state.view.fit(false); }
+    else if ((e.key === 'p' || e.key === 'P') && state.selected && state.selected.kind === 'file') { e.preventDefault(); togglePin(state.data.files[state.selected.index].path); }
+  });
+  cv.addEventListener('focus', () => { if (!state.selected) announce('City focused. Use the arrow keys to move between buildings, Enter to zoom in, P to pin, Home to see everything, Escape to clear.'); });
+}
 
 // ================================================================ go
+renderAccount();
 route();

@@ -1,0 +1,29 @@
+name: Deploy backend
+
+# Deploys worker/ to Cloudflare when it changes. Turned off until you set it up:
+# add the repository variable DEPLOY_WORKER = true and the secret CLOUDFLARE_API_TOKEN
+# (Settings → Secrets and variables → Actions). See worker/README.md.
+on:
+  push:
+    branches: [main]
+    paths: ['worker/**', 'layout.js', 'analysis.js', 'github.js', 'deps.js']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: vars.DEPLOY_WORKER == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Backend tests
+        run: node --test worker/test/worker.test.mjs
+      - uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          workingDirectory: worker

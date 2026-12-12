@@ -34,7 +34,36 @@ Everything runs in the browser with [three.js](https://threejs.org). There is no
 - **Import map.** Scans the whole repo's imports (free for public repos) for "used by" lists and the most-imported files.
 - **Report.** One click exports a Markdown or PDF summary for a team or a code review.
 - **Browser extension.** Adds a "View as city" button to GitHub repo pages. See [`extension/`](extension/).
+
+### Code health, navigation and sharing
+
+- **Possibly unused files.** Code files that nothing imports, after an import scan (with a "Unused files" colour mode).
+- **Import cycles.** Groups of files that import each other in a loop, drawn as red arcs.
+- **Deep links.** The address bar always matches the view (`?repo=…&file=…&mode=…&cam=…`), so any URL can be shared or bookmarked.
+- **Pins and notes.** Pin buildings and write notes. They're saved in your browser, or synced to your GitHub account with the backend.
+- **Remembered settings.** Colour mode, filters and the open tab are remembered per repo.
+- **Keyboard and screen readers.** Arrow keys move between buildings, Enter zooms in, P pins and Home shows everything. Every selection is announced.
+- **Big repos.** The import scan runs in a background worker and can be cancelled. The city only redraws when something changes, and very large cities hide tiny buildings when zoomed out.
+- **Clear errors.** Retry buttons, a live countdown when GitHub's limit is reached, an offline notice and a warning for partial file lists.
+
+### Optional backend
+
+The [`worker/`](worker/) folder is a Cloudflare Worker that adds a shared cache, "Sign in with GitHub", short links with per-repo link previews, synced pins, live badges and weekly watch emails. The site works fully without it. See [worker/README.md](worker/README.md) to set it up (about 15 minutes, free plan).
 - Light and dark themes that follow your system, plus a phone layout.
+
+## Tests
+
+Every push and pull request runs the backend tests and the browser tests (`.github/workflows/ci.yml`). The site only deploys when they pass. To run them yourself:
+
+```bash
+node --test worker/test/worker.test.mjs
+cd tests && npm install && npx playwright install chromium && npx playwright test
+```
+
+## Security
+
+- three.js is served from this repo and pinned by an integrity hash, so there is no third-party script CDN.
+- A strict Content Security Policy only allows the site's own scripts plus GitHub, OSV, Google Fonts and the backend. After editing an inline `<script>` in `index.html`, run `python3 tools/update-csp.py`.
 
 ## Run it locally
 
@@ -58,6 +87,12 @@ python3 -m http.server 8000
 | `deps.js` | Finds imports in source files and matches them to repo files |
 | `analysis.js` | Start-here guide, packages, risky files, import scan, dependency health, risk and the report |
 | `extension/` | Browser extension that adds a "View as city" button to GitHub |
+| `config.js` | The backend's address (empty = no backend) |
+| `scan-worker.js` | Background import scanner |
+| `vendor/three/` | three.js r170, served from this repo and pinned by integrity hash |
+| `worker/` | Optional Cloudflare Worker backend, with its own tests |
+| `tests/` | Browser tests (Playwright) that run on every push |
+| `tools/update-csp.py` | Recomputes the Content Security Policy and integrity hashes |
 | `badge.svg`, `og.png` | README badge and social preview image |
 
 ## Limits

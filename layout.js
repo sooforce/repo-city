@@ -47,7 +47,7 @@ export const KINDS = [
   { id: 'config', name: 'Config & data', color: '#3FB27F' },
   { id: 'assets', name: 'Assets', color: '#C7B9A2' },
 ];
-const TEST_DIR = /(^|\/)(__tests__|__mocks__|tests?|specs?|e2e|cypress|testdata|fixtures)\//i;
+const TEST_DIR = /(^|\/)(__tests__|__mocks__|tests?|specs?|e2e|cypress|testdata|fixtures|test-d|type-?tests?)\//i;
 const TEST_FILE = /(\.|_)(test|spec|tests)\.[a-z0-9]+$|_test\.go$|(^|\/)test_[^/]+\.py$|Tests?\.(java|kt|cs|swift)$/i;
 export function kindOf(path, cat) {
   const c = CATEGORIES[cat].name;

@@ -39,6 +39,10 @@ export class UserError extends Error {
 }
 
 export const rate = { remaining: null, limit: null, reset: null };
+// Where requests go. `proxy` is the Repo City backend (if deployed): requests without a
+// personal token go through it, so everyone shares its cache and its higher rate limit.
+export const api = { base: 'https://api.github.com', proxy: null };
+export const getToken = () => store.get('rc-token');
 export const hasToken = () => !!store.get('rc-token');
 const FRESH_MS = 10 * 60 * 1000;
 
@@ -54,7 +58,8 @@ export async function gh(path, { immutable = false, fresh = false, force = false
   if (token) headers.Authorization = 'Bearer ' + token;
   if (hit && hit.etag) headers['If-None-Match'] = hit.etag;
   let res;
-  try { res = await fetch('https://api.github.com' + path, { headers, cache: 'no-store' }); }
+  const url = (!token && api.proxy ? api.proxy : api.base) + path;
+  try { res = await fetch(url, { headers, cache: 'no-store' }); }
   catch { throw new UserError('Could not reach GitHub', 'Check your connection and try again.'); }
 
   const rem = res.headers.get('x-ratelimit-remaining');

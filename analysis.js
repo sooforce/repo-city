@@ -178,15 +178,16 @@ export function findAlerts(data) {
 }
 
 // ---------------------------------------------------------------- import scan (whole repo)
-const SCANNABLE = new Set(['TypeScript', 'JavaScript', 'Python', 'Go', 'Rust', 'Java / Kotlin', 'C / C++', 'Other code', 'Styles']);
+export const SCANNABLE = new Set(['TypeScript', 'JavaScript', 'Python', 'Go', 'Rust', 'Java / Kotlin', 'C / C++', 'Other code', 'Styles']);
 export const scanLimit = (info) => (info.private ? (hasToken() ? 300 : 0) : 2500);
 export function scanTargets(data) {
   return data.files.filter((f) => SCANNABLE.has(CATEGORIES[f.cat].name) && f.size > 0 && f.size < 512 * 1024 && !IGNORED_DIR.test(f.path))
     .sort((a, b) => a.depth - b.depth || b.size - a.size).slice(0, scanLimit(data.info));
 }
 
+export const scanKey = (data) => `scan3:${data.full}:${data.sha}`;
 export async function scanImports(data, onProgress) {
-  const key = `scan2:${data.full}:${data.sha}`;
+  const key = scanKey(data);
   const cached = await idb.get(key);
   if (cached) return buildGraph(data, cached.files, cached.scanned, cached.total);
   const targets = scanTargets(data);
@@ -199,7 +200,7 @@ export async function scanImports(data, onProgress) {
       try {
         const text = await loadFile(data.info, data.sha, f.path);
         const r = findImports(f.path, text, data.fileSet, data.dirSet, { goModule: data.goModule });
-        out[f.path] = [r.targets.map((t) => (t.kind === 'dir' ? t.path + '/' : t.path)), r.external];
+        out[f.path] = [r.targets.map((t) => (t.kind === 'dir' ? t.path + '/' : t.typeOnly ? '~' + t.path : t.path)), r.external];
       } catch { /* skip unreadable files */ }
       done++;
       if (onProgress && (done % 10 === 0 || done === targets.length)) onProgress(done, targets.length);
@@ -210,15 +211,16 @@ export async function scanImports(data, onProgress) {
   return buildGraph(data, out, targets.length, total);
 }
 
-function buildGraph(data, files, scanned, total) {
+export function buildGraph(data, files, scanned, total) {
   const imports = new Map(), usedBy = new Map(), usedByDir = new Map(), external = new Map();
   for (const [path, [targets, ext]] of Object.entries(files)) {
-    imports.set(path, targets.map((t) => (t.endsWith('/') ? { path: t.slice(0, -1), kind: 'dir' } : { path: t, kind: 'file' })));
+    imports.set(path, targets.map((t) => (t.endsWith('/') ? { path: t.slice(0, -1), kind: 'dir' } : t.startsWith('~') ? { path: t.slice(1), kind: 'file', typeOnly: true } : { path: t, kind: 'file' })));
     external.set(path, ext);
     for (const t of targets) {
       if (t.endsWith('/')) { const k = t.slice(0, -1); if (!usedByDir.has(k)) usedByDir.set(k, []); usedByDir.get(k).push(path); continue; }
-      if (!usedBy.has(t)) usedBy.set(t, []);
-      usedBy.get(t).push(path);
+      const p = t.startsWith('~') ? t.slice(1) : t;
+      if (!usedBy.has(p)) usedBy.set(p, []);
+      usedBy.get(p).push(path);
     }
   }
   return { imports, usedBy, usedByDir, external, scanned, total, files: Object.keys(files).length };
@@ -293,33 +295,48 @@ export function parseManifest(path, eco, text, lock) {
   return deps;
 }
 
+// The OSV database, optionally through the Repo City backend (which adds browser access and caching).
+export const osv = { base: 'https://api.osv.dev' };
+const osvBases = () => [...new Set([osv.base, 'https://api.osv.dev'])];
 async function osvPost(path, body) {
-  const opts = (type) => ({ method: 'POST', headers: { 'Content-Type': type }, body: JSON.stringify(body) });
-  let res;
-  try { res = await fetch('https://api.osv.dev' + path, opts('application/json')); }
-  catch { res = await fetch('https://api.osv.dev' + path, opts('text/plain')); }
-  if (!res.ok) throw new Error('OSV ' + res.status);
-  return res.json();
+  let lastErr;
+  for (const base of osvBases()) {
+    for (const type of ['application/json', 'text/plain']) {
+      try {
+        const res = await fetch(base + path, { method: 'POST', headers: { 'Content-Type': type }, body: JSON.stringify(body) });
+        if (res.ok) return res.json();
+        lastErr = new Error('OSV ' + res.status);
+      } catch (e) { lastErr = e; }
+    }
+  }
+  throw lastErr;
+}
+async function osvGet(path) {
+  for (const base of osvBases()) {
+    try { const r = await fetch(base + path); if (r.ok) return r.json(); } catch { /* try the next */ }
+  }
+  return null;
 }
 
-export async function checkDependencies(data, onProgress) {
+export async function checkDependencies(data, onProgress, { details: withDetails = true, maxManifests = 40, readFile = null } = {}) {
+  const read = readFile || ((p) => loadFile(data.info, data.sha, p));
   const manifests = [];
   for (const f of data.files) {
     if (IGNORED_DIR.test(f.path)) continue;
     const e = ECO_FILES.find(([re]) => re.test(f.path));
     if (e) manifests.push({ path: f.path, eco: e[1] });
   }
-  const list = manifests.slice(0, 40);
+  const list = manifests.slice(0, maxManifests);
   const deps = [];
   let i = 0;
   for (const m of list) {
     onProgress && onProgress(`Reading ${m.path}`);
     try {
-      const text = await loadFile(data.info, data.sha, m.path);
+      const text = await read(m.path);
       let lock = null;
       if (m.eco === 'npm') {
         const lp = (dirOf(m.path) ? dirOf(m.path) + '/' : '') + 'package-lock.json';
-        if (data.byPath.has(lp) && data.files[data.byPath.get(lp)].size < 8 * 1024 * 1024) { try { lock = JSON.parse(await loadFile(data.info, data.sha, lp)); } catch { lock = null; } }
+        if (data.byPath.has(lp) && data.files[data.byPath.get(lp)].size < 8 * 1024 * 1024) { try { lock = JSON.parse(await read(lp)); } catch { lock = null; } }
       }
       deps.push(...parseManifest(m.path, m.eco, text, lock));
     } catch { /* skip */ }
@@ -350,15 +367,11 @@ export async function checkDependencies(data, onProgress) {
   const vulnerable = [];
   packages.forEach((p, k) => { const v = results[k] && results[k].vulns; if (v && v.length) vulnerable.push({ ...p, ids: v.map((x) => x.id) }); });
   // details for the first few vulnerabilities (summary + severity)
-  const ids = [...new Set(vulnerable.flatMap((v) => v.ids))].slice(0, 40);
+  const ids = withDetails ? [...new Set(vulnerable.flatMap((v) => v.ids))].slice(0, 40) : [];
   const details = new Map();
   await Promise.all(ids.map(async (id) => {
-    try {
-      const r = await fetch('https://api.osv.dev/v1/vulns/' + encodeURIComponent(id));
-      if (!r.ok) return;
-      const j = await r.json();
-      details.set(id, { summary: j.summary || (j.details || '').slice(0, 140), severity: (j.database_specific && j.database_specific.severity) || null, aliases: j.aliases || [] });
-    } catch { /* optional */ }
+    const j = await osvGet('/v1/vulns/' + encodeURIComponent(id));
+    if (j) details.set(id, { summary: j.summary || (j.details || '').slice(0, 140), severity: (j.database_specific && j.database_specific.severity) || null, aliases: j.aliases || [] });
   }));
   const rank = { CRITICAL: 0, HIGH: 1, MODERATE: 2, MEDIUM: 2, LOW: 3 };
   for (const v of vulnerable) {
@@ -454,6 +467,16 @@ export function buildReport(ctx) {
     const most = [...graph.usedBy].sort((a, b) => b[1].length - a[1].length).slice(0, 10);
     L.push('## Most imported files', '', `From scanning ${graph.files.toLocaleString()} source files.`, '', '| File | Imported by |', '| --- | --- |', ...most.map(([p, l]) => `| \`${p}\` | ${l.length} files |`), '');
   }
+  if (ctx.unused) {
+    L.push('## Possibly unused files', '');
+    if (!ctx.unused.length) L.push('Every scanned file is imported somewhere.', '');
+    else L.push(`Nothing in the repo imports these ${ctx.unused.length} file(s). Frameworks sometimes load files by name, so check before deleting.`, '', ...ctx.unused.slice(0, 40).map((p) => `- \`${p}\``), ...(ctx.unused.length > 40 ? [`- …and ${ctx.unused.length - 40} more`] : []), '');
+  }
+  if (ctx.cycles) {
+    L.push('## Import cycles', '');
+    if (!ctx.cycles.groups.length) L.push('No circular imports found.', '');
+    else L.push(`${ctx.cycles.groups.length} group(s) of files import each other in a loop:`, '', ...ctx.cycles.groups.slice(0, 15).map((g) => `- ${g.chain.map((p) => '`' + p + '`').join(' → ')}${g.files.length > g.chain.length - 1 ? ` (${g.files.length} files involved)` : ''}`), '');
+  }
   const largest = [...data.files].sort((a, b) => b.size - a.size).slice(0, 10);
   L.push('## Largest files', '', '| File | Size |', '| --- | --- |', ...largest.map((f) => `| \`${f.path}\` | ${formatBytes(f.size)} |`), '');
   return L.join('\n');
@@ -503,4 +526,91 @@ export function reportHtml(md, title) {
     blockquote{margin:0 0 10pt;color:#5B606A}a{color:#2F5BEA}li.sub{list-style:circle;margin-left:16pt}em{color:#5B606A}
     @page{margin:18mm}
   </style></head><body>${out.join('\n')}</body></html>`;
+}
+
+// ---------------------------------------------------------------- dead code + circular imports
+// Files that nothing imports. Only for languages where files import files, and skipping
+// entry points, tests, configs and folders that frameworks load by convention.
+const FILE_IMPORT_LANGS = new Set(['TypeScript', 'JavaScript', 'Python', 'Styles']);
+const CONVENTION_DIR = /(^|\/)(pages|app|routes|api|scripts|bin|cmd|examples?|demos?|docs?|benchmarks?|bench|stories|migrations|e2e|cypress|playwright|\.storybook|\.github|\.vscode|public|static|templates|fixtures|__mocks__|types|typings|@types|plugins|commands|hooks|tasks)\//i;
+const CONVENTION_NAME = /(^|\/)((index|main|cli|server|app|setup|conftest|manage|wsgi|asgi|__init__|__main__|global|globals|polyfills?|env|vite-env|next-env|middleware|instrumentation|layout|page|route|loading|error|not-found)\.[a-z]+|[^/]*\.(config|conf|setup|stories|story|d|spec|test|bench|worker)\.[a-z]+|setup\.py|noxfile\.py|fabfile\.py|tasks\.py)$/i;
+export function unusedFiles(data, graph, stops, pkgs) {
+  if (!graph) return [];
+  const entry = new Set(stops.filter((s) => s.kind === 'file').map((s) => s.path));
+  const out = [];
+  for (const f of data.files) {
+    if (KINDS[f.kind].id !== 'code' || !FILE_IMPORT_LANGS.has(CATEGORIES[f.cat].name)) continue;
+    if (!graph.imports.has(f.path)) continue;            // not scanned
+    if (graph.usedBy.has(f.path)) continue;              // something imports it
+    if (entry.has(f.path) || IGNORED_DIR.test(f.path) || CONVENTION_DIR.test(f.path) || CONVENTION_NAME.test(f.path)) continue;
+    if (f.depth === 0 && CATEGORIES[f.cat].name === 'Python') continue; // top-level scripts
+    if (ENTRY_PATTERNS.some((re) => re.test(f.path))) continue;
+    // In a monorepo, each package has its own entry files (loaded by package name, not by path).
+    const pkg = pkgs && pkgs.ofFile && pkgs.ofFile.get(f.path);
+    if (pkg) { const rel = f.path.slice(pkg.path.length + 1); if (ENTRY_PATTERNS.some((re) => re.test(rel)) || CONVENTION_DIR.test(rel)) continue; }
+    out.push(f.path);
+  }
+  return out.sort();
+}
+
+// Groups of files that import each other in a loop (Tarjan's strongly connected components),
+// each with one example chain for display.
+export function findCycles(graph) {
+  if (!graph) return { groups: [], files: new Set(), edges: [] };
+  const adj = new Map();
+  // Type-only imports are erased at build time, so they can't cause a runtime cycle.
+  for (const [src, targets] of graph.imports) adj.set(src, targets.filter((t) => t.kind === 'file' && !t.typeOnly && graph.imports.has(t.path)).map((t) => t.path));
+  let index = 0;
+  const idx = new Map(), low = new Map(), onStack = new Set(), stack = [], groups = [];
+  const strong = (v0) => {
+    // iterative Tarjan to avoid deep recursion on big repos
+    const work = [[v0, 0]];
+    idx.set(v0, index); low.set(v0, index); index++; stack.push(v0); onStack.add(v0);
+    while (work.length) {
+      const top = work[work.length - 1];
+      const [v, i] = top;
+      const next = adj.get(v) || [];
+      if (i < next.length) {
+        top[1]++;
+        const w = next[i];
+        if (!idx.has(w)) { idx.set(w, index); low.set(w, index); index++; stack.push(w); onStack.add(w); work.push([w, 0]); }
+        else if (onStack.has(w)) low.set(v, Math.min(low.get(v), idx.get(w)));
+      } else {
+        work.pop();
+        if (work.length) { const u = work[work.length - 1][0]; low.set(u, Math.min(low.get(u), low.get(v))); }
+        if (low.get(v) === idx.get(v)) {
+          const comp = [];
+          let w;
+          do { w = stack.pop(); onStack.delete(w); comp.push(w); } while (w !== v);
+          if (comp.length > 1 || (adj.get(v) || []).includes(v)) groups.push(comp);
+        }
+      }
+    }
+  };
+  for (const v of adj.keys()) if (!idx.has(v)) strong(v);
+  const files = new Set(groups.flat());
+  const edges = [];
+  for (const g of groups) {
+    const inG = new Set(g);
+    for (const s of g) for (const t of adj.get(s) || []) if (inG.has(t)) edges.push([s, t]);
+  }
+  const chain = (g) => {
+    const inG = new Set(g);
+    const start = [...g].sort()[0];
+    const prev = new Map([[start, null]]);
+    const q = [start];
+    while (q.length) {
+      const v = q.shift();
+      for (const w of adj.get(v) || []) {
+        if (!inG.has(w)) continue;
+        if (w === start) { const path = [w]; for (let x = v; x; x = prev.get(x)) path.unshift(x); return path; }
+        if (!prev.has(w)) { prev.set(w, v); q.push(w); }
+      }
+    }
+    return [start, start];
+  };
+  return {
+    groups: groups.sort((a, b) => b.length - a.length).map((g) => ({ files: g, chain: chain(g) })),
+    files, edges,
+  };
 }
