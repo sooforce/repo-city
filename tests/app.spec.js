@@ -48,7 +48,7 @@ test('search, imports, pins, notes and deep links', async ({ page }) => {
   await page.click('#panel-body button:has-text("Pin")');
   await page.fill('.note-input', 'Look at the props here');
   await expect(page).toHaveURL(/file=src\/app\/view2\.tsx/);
-  await page.waitForTimeout(600);
+  await page.waitForFunction(() => (localStorage.getItem('rc-pins:acme/storefront') || '').includes('Look at the props here'));
   await page.reload();
   await loaded(page);
   await expect(panel).toContainText('view2.tsx');

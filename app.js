@@ -1891,12 +1891,18 @@ function noteEditor(path) {
   const t = el('textarea', { class: 'text-input note-input', rows: '3', placeholder: 'Add a note (only you see it, unless you share a link)', 'aria-label': 'Note for this file', maxlength: '2000' });
   t.value = state.pins.get(path).note || '';
   let timer;
+  const save = () => { clearTimeout(timer); pendingNote = null; const p = state.pins.get(path); if (!p || p.note === t.value) return; p.note = t.value; p.t = Date.now(); savePins(); };
   t.addEventListener('input', () => {
     clearTimeout(timer);
-    timer = setTimeout(() => { const p = state.pins.get(path); if (!p) return; p.note = t.value; p.t = Date.now(); savePins(); }, 400);
+    pendingNote = save;
+    timer = setTimeout(save, 400);
   });
+  t.addEventListener('blur', () => { if (pendingNote === save) save(); });
   return t;
 }
+// A note typed just before closing or reloading the page is still saved.
+let pendingNote = null;
+window.addEventListener('pagehide', () => { if (pendingNote) pendingNote(); });
 const PIN_COLOR = '#F5C542', SHARED_PIN_COLOR = '#C084FC';
 function drawMarkers() {
   const d = state.data;
