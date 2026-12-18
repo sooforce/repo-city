@@ -1,0 +1,34 @@
+{
+  "name": "repo-city",
+  "displayName": "Repo City",
+  "description": "See your workspace as a 3D city that updates as you code. Folders are districts, files are buildings.",
+  "version": "1.0.0",
+  "publisher": "sooforce",
+  "license": "MIT",
+  "icon": "icon.png",
+  "repository": { "type": "git", "url": "https://github.com/sooforce/repo-city" },
+  "homepage": "https://sooforce.github.io/repo-city/",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Visualization", "Other"],
+  "keywords": ["codebase", "visualization", "3d", "city", "architecture"],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "commands": [
+      { "command": "repoCity.open", "title": "Open Workspace as a City", "category": "Repo City", "icon": "$(globe)" },
+      { "command": "repoCity.reveal", "title": "Show This File in Repo City", "category": "Repo City" }
+    ],
+    "menus": {
+      "explorer/context": [{ "command": "repoCity.reveal", "when": "!explorerResourceIsFolder", "group": "navigation@99" }],
+      "editor/title": [{ "command": "repoCity.open", "group": "navigation@99", "when": "workspaceFolderCount > 0" }]
+    },
+    "configuration": {
+      "title": "Repo City",
+      "properties": {
+        "repoCity.maxFiles": { "type": "number", "default": 50000, "description": "The most files to draw. Very large workspaces are cut off at this number." },
+        "repoCity.exclude": { "type": "string", "default": "**/{node_modules,.git,dist,build,out,.next,.nuxt,target,vendor,__pycache__,.venv,venv,coverage,.cache,.turbo}/**", "description": "Glob of files and folders to leave out of the city." }
+      }
+    }
+  },
+  "scripts": { "package": "vsce package --no-dependencies" }
+}

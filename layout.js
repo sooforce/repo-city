@@ -84,7 +84,9 @@ export function buildTree(entries) {
     }
     const name = parts[parts.length - 1];
     const cat = categorize(name);
-    d.files.push({ name, path: e.path, size: e.size || 0, cat, kind: kindOf(e.path, cat), dir: d, depth: parts.length - 1, rank: 0 });
+    const f = { name, path: e.path, size: e.size || 0, cat, kind: kindOf(e.path, cat), dir: d, depth: parts.length - 1, rank: 0 };
+    if (e.ghost) f.ghost = e.ghost; // removed file, drawn as a flat outline
+    d.files.push(f);
   }
   finalize(root);
   return root;
@@ -93,9 +95,10 @@ export function buildTree(entries) {
 function finalize(d) {
   d.files.sort((a, b) => b.size - a.size || a.name.localeCompare(b.name));
   d.files.forEach((f, i) => { f.rank = i + 1; });
-  d.count = d.files.length;
-  d.size = d.files.reduce((s, f) => s + f.size, 0);
-  d.largest = d.files[0] || null;
+  const real = d.files.filter((f) => !f.ghost);
+  d.count = real.length;
+  d.size = real.reduce((s, f) => s + f.size, 0);
+  d.largest = real[0] || null;
   d.folderCount = 0;
   for (const c of d.dirs.values()) {
     finalize(c);
@@ -170,7 +173,7 @@ export function layoutCity(root) {
   const lm = Math.log1p(maxSize) || 1;
   out.heightFor = (size) => 0.12 + maxH * Math.pow(Math.log1p(size) / lm, 2.4);
   for (const b of out.buildings) {
-    b.h = out.heightFor(b.file.size);
+    b.h = b.file.ghost ? 0.05 : out.heightFor(b.file.size);
     b.y = (b.file.dir.depth + 1) * PLATE_H;
   }
   out.maxH = maxH;
@@ -209,7 +212,7 @@ function layoutFiles(files, r, out) {
 export function languageStats(root) {
   const stats = CATEGORIES.map((c, i) => ({ cat: i, name: c.name, color: c.color, size: 0, count: 0 }));
   (function walk(d) {
-    for (const f of d.files) { stats[f.cat].size += f.size; stats[f.cat].count++; }
+    for (const f of d.files) { if (f.ghost) continue; stats[f.cat].size += f.size; stats[f.cat].count++; }
     for (const c of d.dirs.values()) walk(c);
   })(root);
   const total = stats.reduce((s, x) => s + x.size, 0) || 1;

@@ -1,0 +1,4 @@
+build.sh
+*.vsix
+media/**/README.md
+media/tests/**

@@ -1,0 +1,47 @@
+{
+ "generated": "2026-12-18",
+ "items": [
+  {
+   "repo": "facebook/react",
+   "blurb": "The UI library, as a monorepo of packages.",
+   "files": 7353,
+   "language": "JavaScript",
+   "image": "facebook-react.webp"
+  },
+  {
+   "repo": "torvalds/linux",
+   "blurb": "Drivers dwarf everything else in the kernel.",
+   "files": 67354,
+   "language": "C",
+   "image": "torvalds-linux.webp"
+  },
+  {
+   "repo": "microsoft/vscode",
+   "blurb": "A TypeScript metropolis with one huge src/vs district.",
+   "files": 21730,
+   "language": "TypeScript",
+   "image": "microsoft-vscode.webp"
+  },
+  {
+   "repo": "django/django",
+   "blurb": "Batteries included: a big framework and bigger test suite.",
+   "files": 7109,
+   "language": "Python",
+   "image": "django-django.webp"
+  },
+  {
+   "repo": "golang/go",
+   "blurb": "The Go toolchain and standard library.",
+   "files": 16817,
+   "language": "Go",
+   "image": "golang-go.webp"
+  },
+  {
+   "repo": "tailwindlabs/tailwindcss",
+   "blurb": "A compact monorepo with a Rust engine inside.",
+   "files": 569,
+   "language": "TypeScript",
+   "image": "tailwindlabs-tailwindcss.webp"
+  }
+ ]
+}

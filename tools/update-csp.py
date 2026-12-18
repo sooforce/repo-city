@@ -29,10 +29,10 @@ inline = re.findall(r'<script(?: type="importmap")?>(.*?)</script>', h, re.S)
 hashes = ' '.join("'sha256-" + base64.b64encode(hashlib.sha256(s.encode()).digest()).decode() + "'" for s in inline)
 csp = ("default-src 'self'; "
        f"script-src 'self' https://static.cloudflareinsights.com {hashes}; "
-       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-       "font-src https://fonts.gstatic.com; "
+       "style-src 'self' 'unsafe-inline'; "
+       "font-src 'self'; "
        "img-src 'self' data: blob: https://avatars.githubusercontent.com https://*.workers.dev; "
-       "connect-src 'self' https://api.github.com https://raw.githubusercontent.com https://api.osv.dev https://*.workers.dev https://cloudflareinsights.com; "
+       "connect-src 'self' https://api.github.com https://raw.githubusercontent.com https://api.osv.dev https://*.workers.dev https://cloudflareinsights.com https://*.ingest.sentry.io https://*.ingest.us.sentry.io https://*.ingest.de.sentry.io; "
        "worker-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'")
 h = re.sub(r'<meta http-equiv="Content-Security-Policy" content="[^"]*">',
            f'<meta http-equiv="Content-Security-Policy" content="{csp}">', h)

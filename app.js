@@ -1,11 +1,15 @@
 import { buildTree, layoutCity, languageStats, demoEntries, formatBytes, CATEGORIES, KINDS, PLATE_H } from './layout.js';
 import { CityView, webglOK } from './city.js';
-import { store, UserError, rate, hasToken, loadRepo, loadHistory, historyDepth, loadSnapshots, snapshotCount, loadFile, treeEntries, api, getToken, idb } from './github.js';
+import { store, UserError, rate, hasToken, loadRepo, loadHistory, historyDepth, loadSnapshots, snapshotCount, treeEntries, api, getToken, idb, gh } from './github.js';
 import * as config from './config.js';
 // Read settings defensively: a missing entry in config.js just switches that feature off.
 const WORKER_URL = typeof config.WORKER_URL === 'string' ? config.WORKER_URL : '';
+const SENTRY_DSN = typeof config.SENTRY_DSN === 'string' ? config.SENTRY_DSN.trim() : '';
+// Inside the VS Code extension the page is told so by a meta tag (no inline scripts are allowed there).
+const isVSCode = !!document.querySelector('meta[name="rc-host"][content="vscode"]');
 import { findImports } from './deps.js';
-import { startHere, findPackages, namePackages, findAlerts, LEVELS, scanImports, scanLimit, scanTargets, folderDeps, checkDependencies, filesUsingVulnerable, riskScores, buildReport, reportHtml, osv, scanKey, buildGraph, SCANNABLE, unusedFiles, findCycles } from './analysis.js';
+import { fromFileList, fromDrop } from './local.js';
+import { startHere, findPackages, namePackages, findAlerts, LEVELS, scanImports, scanLimit, scanTargets, folderDeps, checkDependencies, filesUsingVulnerable, riskScores, buildReport, reportHtml, osv, scanKey, buildGraph, SCANNABLE, unusedFiles, findCycles, readOf } from './analysis.js';
 
 // ================================================================ helpers
 const $ = (id) => document.getElementById(id);
@@ -54,7 +58,7 @@ function announce(text) {
   n.textContent = '';
   announceTimer = setTimeout(() => { n.textContent = text; }, 60);
 }
-const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? '' : 's'}`;
+const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? '' : /(s|x|ch|sh)$/.test(w) ? 'es' : 's'}`;
 const encPath = (p) => p.split('/').map(encodeURIComponent).join('/');
 const fmtDate = (t) => new Date(t).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
 const fmtMonth = (t) => new Date(t).toLocaleDateString([], { year: 'numeric', month: 'short' });
@@ -213,13 +217,23 @@ function parseRepo(input) {
   const owner = parts[0], repo = parts[1].replace(/\.git$/i, '');
   if (!/^[A-Za-z0-9-]{1,39}$/.test(owner) || !/^[A-Za-z0-9._-]{1,100}$/.test(repo)) return null;
   const ref = parts[2] === 'tree' && parts.length > 3 ? parts.slice(3).join('/') : null;
-  return { owner, repo, ref };
+  const pr = (parts[2] === 'pull' || parts[2] === 'pulls') && /^\d{1,7}$/.test(parts[3] || '') ? Number(parts[3]) : null;
+  return { owner, repo, ref, pr };
 }
 function route() {
+  if (isVSCode) return;
   const p = new URLSearchParams(location.search);
+  if (p.get('local')) {
+    if (state.data && state.data.source === 'local') return;
+    history.replaceState(null, '', location.pathname);
+    showLanding();
+    toast("For privacy, local folders can't be reopened from a link. Open the folder again.", 5000);
+    return;
+  }
   const parsed = p.get('repo') ? parseRepo(p.get('repo')) : null;
   if (parsed) {
     if (p.get('ref')) parsed.ref = p.get('ref');
+    if (/^\d{1,7}$/.test(p.get('pr') || '')) parsed.pr = Number(p.get('pr'));
     showApp(parsed);
   } else showLanding();
 }
@@ -227,6 +241,7 @@ const VIEW_PARAMS = ['file', 'cam', 'mode', 'view'];
 function navigate(parsed) {
   const q = new URLSearchParams({ repo: `${parsed.owner}/${parsed.repo}` });
   if (parsed.ref) q.set('ref', parsed.ref);
+  if (parsed.pr) q.set('pr', String(parsed.pr));
   history.pushState(null, '', '?' + q.toString().replace('%2F', '/'));
   route();
 }
@@ -234,6 +249,8 @@ window.addEventListener('popstate', route);
 
 function showLanding() {
   stopModes();
+  stopWeather();
+  hideHints();
   $('app').hidden = true;
   $('landing').hidden = false;
   document.title = 'Repo City — see any codebase as a city';
@@ -249,18 +266,21 @@ function showLanding() {
   }
 }
 
-function showApp(parsed) {
+function appShell() {
   $('landing').hidden = true;
   $('app').hidden = false;
   dropView(state.demo); state.demo = null;
-  if (!webglOK()) { showError(new UserError('3D is not available', 'This browser or device has WebGL turned off, so the city cannot be drawn.')); return; }
+  if (!webglOK()) { showError(new UserError('3D is not available', 'This browser or device has WebGL turned off, so the city cannot be drawn.')); return false; }
   if (!state.view) {
     state.view = makeView($('city'), { exportable: true });
     state.view.setNight(state.night);
     bindStage();
     bindKeyboardNav();
   }
-  load(parsed);
+  return true;
+}
+function showApp(parsed) {
+  if (appShell()) load(parsed);
 }
 
 // ================================================================ loading a repo
@@ -296,74 +316,140 @@ $('error-signin').addEventListener('click', () => startSignIn(false));
 window.addEventListener('offline', () => toast("You're offline. Things already loaded keep working.", 5000));
 window.addEventListener('online', () => toast('Back online'));
 
-async function load(parsed, force = false) {
-  const id = ++state.loadId;
+function resetForLoad() {
   stopModes();
-  state.parsed = parsed;
   $('error').hidden = true;
   fillPanel();
   $('stats').replaceChildren();
-  $('repo-name').textContent = `${parsed.owner}/${parsed.repo}`;
-  $('repo-name').href = `https://github.com/${parsed.owner}/${parsed.repo}`;
-  $('repo-ref').textContent = parsed.ref || '…';
-  document.title = `${parsed.owner}/${parsed.repo} · Repo City`;
   state.view.clearCity();
   state.selected = null; state.history = null; state.deps = null; state.data = null;
   state.pkgs = null; state.alerts = null; state.stops = []; state.pkgJson = null; state.graph = null; state.health = null;
   state.vulnFiles = new Map(); state.vulnManifests = new Set(); state.risk = null;
   state.unused = null; state.cycles = null; state.pins = new Map(); state.sharedPins = []; state.camMoved = false;
+  state.codeSearch = null; state.changes = null; state.owners = null; state.weather = null; state.pr = null;
+  stopWeather();
   closeResults();
-  setLoading(`Reading ${parsed.owner}/${parsed.repo}…`);
+}
+
+async function load(parsed, force = false) {
+  const id = ++state.loadId;
+  resetForLoad();
+  state.parsed = parsed;
+  state.localSrc = null;
+  $('repo-name').textContent = `${parsed.owner}/${parsed.repo}`;
+  $('repo-name').href = `https://github.com/${parsed.owner}/${parsed.repo}`;
+  $('repo-ref').textContent = parsed.pr ? `PR #${parsed.pr}` : parsed.ref || '…';
+  document.title = `${parsed.owner}/${parsed.repo} · Repo City`;
+  setLoading(parsed.pr ? `Reading pull request #${parsed.pr}…` : `Reading ${parsed.owner}/${parsed.repo}…`);
   try {
+    if (parsed.pr) { const r = await loadPullRequest(parsed, force); if (id !== state.loadId) return; await buildCity(id, r); return; }
     const r = await loadRepo(parsed.owner, parsed.repo, parsed.ref, force);
     if (id !== state.loadId) return;
-    setLoading('Building the city…');
-    await new Promise((res) => setTimeout(res, 16));
-    const root = buildTree(treeEntries(r.tree));
-    if (!root.count) throw new UserError('Nothing to draw', 'This repository has no files on that branch.');
-    const layout = layoutCity(root);
-    const files = layout.buildings.map((b) => b.file);
-    const info = r.info;
-    state.data = {
-      info, ref: r.ref, sha: r.sha, owner: info.owner.login, repo: info.name, full: info.full_name, root, layout, files,
-      indexOf: new Map(files.map((f, i) => [f, i])), byPath: new Map(files.map((f, i) => [f.path, i])),
-      plateOf: new Map(layout.plates.map((p, i) => [p.dir, i])), dirByPath: new Map(layout.plates.map((p) => [p.dir.path, p.dir])),
-      fileSet: new Set(files.map((f) => f.path)), dirSet: new Set(layout.plates.map((p) => p.dir.path).filter(Boolean)),
-      langs: languageStats(root), cached: r.cached, cachedAt: r.cachedAt, tree: r.tree,
-    };
-    $('repo-name').textContent = info.full_name;
-    $('repo-name').href = info.html_url;
-    $('repo-ref').textContent = r.ref;
-    document.title = `${info.full_name} · Repo City`;
-    state.view.renderer.domElement.setAttribute('aria-label', `${info.full_name} drawn as a 3D city with ${plural(root.count, 'file')}. Use the arrow keys to move between buildings.`);
-    state.view.setCity(layout);
-    state.pkgs = findPackages(state.data);
-    state.alerts = findAlerts(state.data);
-    state.stops = startHere(state.data, null, null);
-    $('opt-package').disabled = !state.pkgs.list.length;
-    // Restore this repo's remembered settings (cheap colour modes only; others need extra requests).
-    const prefs = loadPrefs(info.full_name);
-    const cheap = (m) => ['lang', 'kind', 'alerts'].includes(m) || (m === 'package' && state.pkgs.list.length);
-    setColorMode(cheap(prefs.mode) ? prefs.mode : cheap(state.colorMode) ? state.colorMode : 'lang');
-    state.hidden = new Set(Array.isArray(prefs.hidden) ? prefs.hidden.filter((k) => KINDS.some((x) => x.id === k)) : []);
-    filterPop.querySelectorAll('input[data-kind]').forEach((c) => { c.checked = !state.hidden.has(c.dataset.kind); });
-    if (prefs.tab === 'files' || prefs.tab === 'details') state.tab = prefs.tab;
-    for (const id of ['details', 'files']) { $('tab-' + id).setAttribute('aria-selected', String(id === state.tab)); $('tab-' + id).tabIndex = id === state.tab ? 0 : -1; }
-    state.view.onSettle = () => { state.camMoved = true; syncUrl(); };
-    loadPins(state.data);
-    applyColors();
-    applyFilters();
-    applyRings();
-    renderStats();
-    renderPanel();
-    setLoading(null);
-    announce(`${info.full_name} loaded: ${plural(root.count, 'file')} in ${plural(root.folderCount, 'folder')}.`);
-    enrich(state.data);
-    applyLinkedView(new URLSearchParams(location.search), state.data);
-    if (r.tree.truncated) toast('Very large repo: GitHub sent only part of the file list, so some files are missing.', 5000);
+    await buildCity(id, { ...r, source: 'github' });
   } catch (err) {
     if (id === state.loadId) showError(err);
   }
+}
+
+// Open a folder from the user's computer. Nothing is uploaded.
+async function openLocal(result) {
+  if (!result) return;
+  if (result.error) { toast(result.error, 5000); return; }
+  if (!result.files.size) { toast('That folder has no files to show.'); return; }
+  if (!appShell()) return;
+  history.pushState(null, '', '?local=' + encodeURIComponent(result.name));
+  const id = ++state.loadId;
+  resetForLoad();
+  state.parsed = null;
+  state.localSrc = result;
+  setLoading(`Reading ${result.name}…`);
+  const entries = [...result.files].map(([path, f]) => ({ type: 'blob', path, size: f.size }));
+  const info = {
+    full_name: result.name, name: result.name, owner: { login: 'local' }, html_url: '', stargazers_count: 0, language: null, license: null,
+    private: true, local: true, created_at: null,
+    description: `A folder on your computer. Nothing was uploaded.${result.skipped ? ` ${result.skipped.toLocaleString()} generated or ignored files were skipped (dependencies, build output, .gitignore).` : ''}`,
+  };
+  try {
+    await buildCity(id, {
+      source: 'local', info, ref: 'local', sha: 'local-' + Math.random().toString(36).slice(2), entries,
+      tree: { truncated: result.truncated, files: entries.map((e) => [e.path, e.size]) }, cached: false, cachedAt: Date.now(),
+      read: (p) => { const f = result.files.get(p); return f ? f.text() : Promise.reject(new Error('missing')); },
+    });
+  } catch (err) {
+    if (id === state.loadId) showError(err);
+  }
+}
+
+const isGH = () => !!(state.data && state.data.source === 'github');
+
+async function buildCity(id, r) {
+  setLoading('Building the city…');
+  await new Promise((res) => setTimeout(res, 16));
+  let entries = r.entries || treeEntries(r.tree);
+  const changes = r.pr ? null : await visitDiff(r, entries);
+  if (id !== state.loadId) return;
+  if (changes && changes.deleted && changes.deleted.length) entries = entries.concat(changes.deleted.slice(0, 400).map(([path, size]) => ({ type: 'blob', path, size, ghost: 'deleted' })));
+  const root = buildTree(entries);
+  if (!root.count) throw new UserError('Nothing to draw', r.source === 'github' ? 'This repository has no files on that branch.' : 'This folder has no files Repo City can show.');
+  const layout = layoutCity(root);
+  const files = layout.buildings.map((b) => b.file);
+  const info = r.info;
+  state.data = {
+    source: r.source, read: r.read || null, info, ref: r.ref, sha: r.sha, owner: info.owner.login, repo: info.name, full: info.full_name, root, layout, files,
+    indexOf: new Map(files.map((f, i) => [f, i])), byPath: new Map(files.map((f, i) => [f.path, i])),
+    plateOf: new Map(layout.plates.map((p, i) => [p.dir, i])), dirByPath: new Map(layout.plates.map((p) => [p.dir.path, p.dir])),
+    fileSet: new Set(files.map((f) => f.path)), dirSet: new Set(layout.plates.map((p) => p.dir.path).filter(Boolean)),
+    langs: languageStats(root), cached: r.cached, cachedAt: r.cachedAt, tree: r.tree, ghosts: r.ghosts || null,
+  };
+  if (r.pr) state.pr = r.pr;
+  state.changes = changes;
+  const gh = r.source === 'github';
+  $('repo-name').textContent = info.full_name;
+  if (gh) $('repo-name').href = info.html_url; else $('repo-name').removeAttribute('href');
+  $('repo-ref').textContent = r.pr ? `PR #${r.pr.number}` : gh ? r.ref : r.source === 'vscode' ? 'VS Code workspace' : 'local folder';
+  document.title = `${info.full_name} · Repo City`;
+  state.view.renderer.domElement.setAttribute('aria-label', `${info.full_name} drawn as a 3D city with ${plural(root.count, 'file')}. Use the arrow keys to move between buildings.`);
+  state.view.setCity(layout);
+  state.pkgs = findPackages(state.data);
+  state.alerts = findAlerts(state.data);
+  state.stops = startHere(state.data, null, null);
+  applySourceGates();
+  // Restore this repo's remembered settings (cheap colour modes only; others need extra requests).
+  const prefs = loadPrefs(info.full_name);
+  const cheap = (m) => ['lang', 'kind', 'alerts'].includes(m) || (m === 'package' && state.pkgs.list.length);
+  const hasChanges = changes && changes.count > 0;
+  setColorMode(r.pr ? 'pr' : hasChanges ? 'changes' : cheap(prefs.mode) ? prefs.mode : cheap(state.colorMode) ? state.colorMode : 'lang');
+  state.hidden = new Set(Array.isArray(prefs.hidden) ? prefs.hidden.filter((k) => KINDS.some((x) => x.id === k)) : []);
+  filterPop.querySelectorAll('input[data-kind]').forEach((c) => { c.checked = !state.hidden.has(c.dataset.kind); });
+  if (prefs.tab === 'files' || prefs.tab === 'details') state.tab = prefs.tab;
+  for (const tid of ['details', 'files']) { $('tab-' + tid).setAttribute('aria-selected', String(tid === state.tab)); $('tab-' + tid).tabIndex = tid === state.tab ? 0 : -1; }
+  state.view.onSettle = () => { state.camMoved = true; syncUrl(); };
+  loadPins(state.data);
+  applyColors();
+  applyFilters();
+  applyRings();
+  renderStats();
+  renderPanel();
+  if (hasChanges) toast(`${plural(changes.count, 'file')} changed since your last visit on ${fmtDate(changes.since)}`, 4500);
+  setLoading(null);
+  announce(`${info.full_name} loaded: ${plural(root.count, 'file')} in ${plural(root.folderCount, 'folder')}.`);
+  enrich(state.data);
+  if (gh) applyLinkedView(new URLSearchParams(location.search), state.data);
+  if (r.tree && r.tree.truncated) toast(gh ? 'Very large repo: GitHub sent only part of the file list, so some files are missing.' : 'Very large folder: only the first 150,000 files are shown.', 5000);
+  showHintsOnce();
+}
+
+// Features that need GitHub (history, time-lapse, weather, sharing) are hidden for local folders.
+function applySourceGates() {
+  const gh = isGH();
+  for (const id of ['tl-btn', 'weather-btn']) { const b = $(id); if (b) b.hidden = !gh; }
+  for (const v of ['activity', 'age', 'risk', 'owners']) { const o = $('color-mode').querySelector(`option[value="${v}"]`); if (o) o.disabled = !gh; }
+  $('opt-package').disabled = !(state.pkgs && state.pkgs.list.length);
+  const prOpt = $('color-mode').querySelector('option[value="pr"]'); if (prOpt) prOpt.hidden = prOpt.disabled = !state.pr;
+  const chOpt = $('color-mode').querySelector('option[value="changes"]'); if (chOpt) chOpt.disabled = !(state.changes && state.changes.count);
+  const srOpt = $('color-mode').querySelector('option[value="search"]'); if (srOpt) srOpt.hidden = srOpt.disabled = !state.codeSearch;
+  $('start-btn').querySelector('.tool-label').textContent = state.pr ? 'Review tour' : 'Start here';
+  $('pr-btn').hidden = !gh;
 }
 
 // ================================================================ colours + filters
@@ -374,7 +460,23 @@ const neutral = () => NEUTRAL[state.night ? 'night' : currentTheme()];
 
 const PKG_COLORS = ['#4F8CF7', '#E3B341', '#2FB5A3', '#D16BA5', '#E0703E', '#9C6ADE', '#7CC8E8', '#3FB27F', '#C9564F', '#C7B9A2'];
 const RISK = ['#2FB5A3', '#E3B341', '#F0533A'];
+const GHOST = { deleted: '#8E8A99', removed: '#B5706A' };
+const PR_COLORS = { added: '#3FB27F', modified: '#E3B341', changed: '#E3B341', renamed: '#9C6ADE', copied: '#7CC8E8', removed: '#B5706A' };
+const CHANGE_COLORS = { added: '#3FB27F', grown: '#E3B341', shrunk: '#4F8CF7' };
+const SEARCH_RAMP = ['#E3B341', '#F0533A'];
 function fileColor(f, mode = state.colorMode) {
+  if (f.ghost) return GHOST[f.ghost] || GHOST.deleted;
+  if (mode === 'pr') { const c = state.pr && state.pr.files.get(f.path); return c ? PR_COLORS[c.status] || PR_COLORS.modified : neutral(); }
+  if (mode === 'changes') {
+    const c = state.changes;
+    if (!c || !c.count) return neutral();
+    return c.added.has(f.path) ? CHANGE_COLORS.added : c.grown.has(f.path) ? CHANGE_COLORS.grown : c.shrunk.has(f.path) ? CHANGE_COLORS.shrunk : neutral();
+  }
+  if (mode === 'owners') { const o = state.owners && state.owners.fileOwner.get(f.path); return o ? state.owners.color.get(o.who) || OTHER_OWNER : neutral(); }
+  if (mode === 'search') {
+    const C = state.codeSearch, m = C && C.map && C.map.get(f.path);
+    return m ? ramp(SEARCH_RAMP, Math.min(1, Math.log1p(m.count) / Math.log1p(C.maxCount || 1))) : neutral();
+  }
   if (mode === 'kind') return KINDS[f.kind].color;
   if (mode === 'risk') { const r = state.risk && state.risk.map.get(f.path); return r == null ? neutral() : ramp(RISK, r); }
   if (mode === 'package') { const p = state.pkgs && state.pkgs.ofFile.get(f.path); return p ? PKG_COLORS[p.index % PKG_COLORS.length] : neutral(); }
@@ -401,14 +503,21 @@ function setColorMode(m) {
   if (state.view && state.data && !state.tl) {
     if (m === 'cycles') drawCycleArcs();
     else if (!state.deps) state.view.clearArcs();
+    applyRings();
   }
 }
-const MODES = new Set(['lang', 'kind', 'activity', 'age', 'risk', 'package', 'alerts', 'vulns', 'unused', 'cycles']);
+const MODES = new Set(['lang', 'kind', 'activity', 'age', 'risk', 'package', 'alerts', 'vulns', 'unused', 'cycles', 'owners', 'changes', 'pr', 'search']);
 // Switch colour mode, loading whatever data the mode needs first. Returns false if it could not.
 async function switchMode(m) {
   if (!MODES.has(m) || !state.data) return false;
   const prev = state.colorMode;
   if (m === 'package' && !(state.pkgs && state.pkgs.list.length)) return false;
+  if ((m === 'pr' && !state.pr) || (m === 'search' && !state.codeSearch) || (m === 'changes' && !(state.changes && state.changes.count))) { setColorMode(prev); return false; }
+  if (m === 'owners' && !state.owners) {
+    $('color-mode').value = prev;
+    if (!isGH() || !(await ensureHistory())) { setColorMode(prev); return false; }
+    state.owners = computeOwners(state.data, state.history);
+  }
   if ((m === 'activity' || m === 'age' || m === 'risk') && !state.history) {
     $('color-mode').value = prev;
     if (!(await ensureHistory())) { setColorMode(prev); return false; }
@@ -530,6 +639,26 @@ function colorKey() {
   }
   const grad = (stops) => el('div', { class: 'gradient', style: `background:linear-gradient(90deg,${stops.join(',')})` });
   const sw = (c, label, right) => el('div', { class: 'key-row' }, el('span', {}, el('i', { class: 'swatch', style: `background:${c}` }), label), right != null ? el('span', { class: 'mono muted' }, right) : null);
+  if (m === 'pr' && state.pr) {
+    const c = state.pr.counts;
+    return el('div', { class: 'section' }, kicker('Pull request'), sw(PR_COLORS.added, 'Added', c.added || 0), sw(PR_COLORS.modified, 'Changed', c.modified || 0), sw(PR_COLORS.renamed, 'Renamed', c.renamed || 0),
+      sw(GHOST.removed, 'Removed (flat ghost)', c.removed || 0), sw(neutral(), 'Not touched'));
+  }
+  if (m === 'changes' && state.changes && state.changes.count) {
+    const c = state.changes;
+    return el('div', { class: 'section' }, kicker('Since ' + fmtDate(c.since)), sw(CHANGE_COLORS.added, 'New', c.added.size), sw(CHANGE_COLORS.grown, 'Grew', c.grown.size), sw(CHANGE_COLORS.shrunk, 'Shrank', c.shrunk.size),
+      sw(GHOST.deleted, 'Deleted (flat ghost)', c.deleted.length), sw(neutral(), 'Unchanged'));
+  }
+  if (m === 'owners' && state.owners) {
+    const o = state.owners;
+    return el('div', { class: 'section' }, kicker('Main contributor'),
+      o.people.slice(0, 9).map((p) => sw(p.color, p.who, Math.round(p.share * 100) + '%')),
+      o.people.length > 9 ? sw(OTHER_OWNER, `${o.people.length - 9} others`) : null, sw(neutral(), 'Not changed recently'),
+      el('p', { class: 'hint' }, `Each file takes the colour of whoever changed the most lines in it during the last ${plural(state.history.commits, 'commit')}. Outlined folders depend on one person.`));
+  }
+  if (m === 'search' && state.codeSearch) {
+    return el('div', { class: 'section' }, kicker('Code search'), grad(SEARCH_RAMP), el('div', { class: 'key-row' }, el('span', {}, '1 match'), el('span', {}, plural(state.codeSearch.maxCount || 1, 'match'))), sw(neutral(), 'No match'));
+  }
   if (m === 'package' && state.pkgs) {
     return el('div', { class: 'section' }, kicker('Packages'),
       state.pkgs.list.slice(0, 12).map((p) => sw(PKG_COLORS[p.index % PKG_COLORS.length], p.name, p.files.toLocaleString())),
@@ -641,7 +770,7 @@ $('panel-tabs').addEventListener('keydown', (e) => {
 
 function renderSummary() {
   const d = state.data, info = d.info;
-  const meta = [`★ ${info.stargazers_count.toLocaleString()}`, info.language, info.license && info.license.spdx_id !== 'NOASSERTION' ? info.license.spdx_id : null].filter(Boolean).join(' · ');
+  const meta = info.local ? (d.source === 'vscode' ? 'Open in VS Code' : 'Local folder') : [`★ ${info.stargazers_count.toLocaleString()}`, info.language, info.license && info.license.spdx_id !== 'NOASSERTION' ? info.license.spdx_id : null].filter(Boolean).join(' · ');
   fillPanel(
     el('div', { class: 'section' },
       kicker('Repository'),
@@ -653,6 +782,11 @@ function renderSummary() {
         stat('Total size', formatBytes(d.root.size)),
         d.root.largest ? stat('Largest file', d.root.largest.name, () => selectFile(d.indexOf.get(d.root.largest), true)) : null),
       el('p', { class: 'hint' }, 'Click a building to inspect a file, or a plate to inspect a folder.')),
+    state.pr ? [divider(), prSection()] : null,
+    state.codeSearch ? [divider(), codeSearchSection()] : null,
+    state.changes && state.changes.since ? [divider(), changesSection()] : null,
+    state.weather ? [divider(), weatherSection()] : null,
+    state.owners ? [divider(), ownersSection()] : null,
     d.tree.truncated ? el('div', { class: 'alert alert-medium' }, el('div', { class: 'alert-head' }, el('span', { class: 'level' }, 'Partial'), 'Very large repo'),
       el('p', { class: 'hint' }, `GitHub returned only part of the file list, so this city shows ${d.root.count.toLocaleString()} files. Pick a branch or a smaller repo for the full picture.`)) : null,
     state.pins.size || state.sharedPins.length ? [divider(), pinsSection()] : null,
@@ -660,15 +794,14 @@ function renderSummary() {
     state.pkgs && state.pkgs.list.length ? [divider(), packagesSection()] : null,
     divider(), alertsSection(),
     divider(), colorKey(),
-    divider(), historySection(),
+    isGH() ? [divider(), historySection()] : null,
     state.risk && state.risk.top.length ? [divider(), riskSection()] : null,
     divider(), healthSection(),
     divider(), scanSection(),
     state.graph ? [divider(), codeHealthSection()] : null,
     divider(), reportSection(),
-    backend.email && !d.info.private ? [divider(), watchSection()] : null,
-    divider(), badgeSection(),
-    divider(), cacheNote());
+    backend.email && isGH() && !d.info.private ? [divider(), watchSection()] : null,
+    isGH() ? [divider(), badgeSection(), divider(), cacheNote()] : null);
 }
 
 function stopRow(s, k) {
@@ -829,6 +962,7 @@ function renderFile(f) {
       kicker('Selected file', closeBtn()),
       el('div', {}, el('h2', { class: 'title' }, f.name), el('div', { class: 'path' }, f.path)),
       group ? el('div', { class: 'alert alert-' + alert }, el('div', { class: 'alert-head' }, el('span', { class: 'level' }, LEVELS[alert].name), group.title)) : null,
+      fileBadges(f),
       vul ? el('div', { class: 'alert alert-high' }, el('div', { class: 'alert-head' }, el('span', { class: 'level' }, 'Vulnerable'), 'Imports ' + [...new Set(vul)].join(', '))) : null,
       el('div', { class: 'grid2' },
         stat('Size', formatBytes(f.size)),
@@ -838,11 +972,14 @@ function renderFile(f) {
         pkg ? stat('Package', pkg.name, () => selectDir(d.dirByPath.get(pkg.path), true)) : null,
         state.history ? stat('Recent edits', h ? plural(h.edits, 'edit') : 'None') : null,
         state.history ? stat('Last change', h ? fmtDate(h.last) : 'Before ' + fmtDate(state.history.oldest)) : null,
-        risk != null ? stat('Risk', String(Math.round(risk * 100))) : null),
+        risk != null ? stat('Risk', String(Math.round(risk * 100))) : null,
+        state.owners && state.owners.fileOwner.get(f.path) ? stat('Main contributor', `${state.owners.fileOwner.get(f.path).who} · ${Math.round(state.owners.fileOwner.get(f.path).share * 100)}%`) : null),
       state.unusedSet && state.unusedSet.has(f.path) ? el('div', { class: 'alert alert-low' }, el('div', { class: 'alert-head' }, el('span', { class: 'level' }, 'Unused?'), 'Nothing in the repo imports this file')) : null,
       state.cycles && state.cycles.files.has(f.path) ? el('div', { class: 'alert alert-medium' }, el('div', { class: 'alert-head' }, el('span', { class: 'level' }, 'Cycle'), 'Part of a circular import')) : null,
       el('div', { class: 'btn-row' },
-        el('a', { class: 'btn', href: `https://github.com/${d.owner}/${d.repo}/blob/${encPath(d.ref)}/${encPath(f.path)}`, target: '_blank', rel: 'noopener' }, icon('ext'), 'Open on GitHub'),
+        isGH() ? el('a', { class: 'btn', href: `https://github.com/${d.owner}/${d.repo}/blob/${encPath(d.ref)}/${encPath(f.path)}`, target: '_blank', rel: 'noopener' }, icon('ext'), 'Open on GitHub')
+          : d.source === 'vscode' ? el('button', { type: 'button', class: 'btn', onclick: () => vscodeOpen(f.path) }, icon('ext'), 'Open in editor')
+            : el('button', { type: 'button', class: 'btn', onclick: () => copy(f.path, 'Path copied') }, icon('copy'), 'Copy path'),
         el('button', { type: 'button', class: 'btn' + (state.pins.has(f.path) ? ' btn-on' : ''), 'aria-pressed': String(state.pins.has(f.path)), onclick: () => togglePin(f.path) }, icon('pin'), state.pins.has(f.path) ? 'Pinned' : 'Pin')),
       state.pins.has(f.path) ? noteEditor(f.path) : null,
       f.dir.path ? el('button', { type: 'button', class: 'btn wide', onclick: () => selectDir(f.dir, true) }, icon('folder'), 'Show its folder') : null),
@@ -874,7 +1011,7 @@ function renderDir(dir) {
         stat('Size', formatBytes(dir.size)),
         dir.largest ? stat('Largest file', dir.largest.name, () => selectFile(d.indexOf.get(dir.largest), true)) : null),
       el('div', { class: 'kind-row' }, KINDS.map((k, i) => kinds[i] ? el('span', { class: 'mini-chip' }, el('i', { class: 'swatch', style: `background:${k.color}` }), `${kinds[i]} ${k.name.toLowerCase()}`) : null)),
-      el('a', { class: 'btn wide', href: `https://github.com/${d.owner}/${d.repo}/tree/${encPath(d.ref)}/${encPath(dir.path)}`, target: '_blank', rel: 'noopener' }, icon('ext'), 'Open on GitHub'),
+      isGH() ? el('a', { class: 'btn wide', href: `https://github.com/${d.owner}/${d.repo}/tree/${encPath(d.ref)}/${encPath(dir.path)}`, target: '_blank', rel: 'noopener' }, icon('ext'), 'Open on GitHub') : null,
       dir.parent && dir.parent.path ? el('button', { type: 'button', class: 'btn wide', onclick: () => selectDir(dir.parent, true) }, icon('folder'), 'Up to ' + dir.parent.name + '/') : null),
     divider(),
     el('div', { class: 'section' }, kicker('Languages here'),
@@ -945,7 +1082,7 @@ async function readImports(f) {
   const id = ++state.depsId;
   const d = state.data;
   try {
-    const text = await loadFile(d.info, d.sha, f.path);
+    const text = await readOf(d)(f.path);
     if (id !== state.depsId || state.data !== d) return;
     const r = findImports(f.path, text, d.fileSet, d.dirSet, { goModule: d.goModule });
     state.deps = { path: f.path, ...r };
@@ -983,12 +1120,12 @@ function drawArcs() {
 // ================================================================ background enrichment
 async function enrich(d) {
   if (d.byPath.has('go.mod')) {
-    try { const m = /^module\s+(\S+)/m.exec(await loadFile(d.info, d.sha, 'go.mod')); if (m) d.goModule = m[1]; } catch { /* optional */ }
+    try { const m = /^module\s+(\S+)/m.exec(await readOf(d)('go.mod')); if (m) d.goModule = m[1]; } catch { /* optional */ }
   }
   const rootPkg = d.byPath.has('package.json') ? 'package.json' : null;
   if (rootPkg && d.files[d.byPath.get(rootPkg)].size < 512 * 1024) {
     try {
-      const j = JSON.parse(await loadFile(d.info, d.sha, rootPkg));
+      const j = JSON.parse(await readOf(d)(rootPkg));
       if (state.data !== d) return;
       state.pkgJson = j;
       state.stops = startHere(d, state.history, j);
@@ -1004,7 +1141,9 @@ async function enrich(d) {
 function applyRings() {
   const d = state.data;
   if (!d || !state.pkgs || state.tl) return;
-  state.view.setRings(state.pkgs.list.map((p) => d.layout.plates[d.plateOf.get(d.dirByPath.get(p.path))]).filter(Boolean)
+  // Ownership mode outlines the folders that only one person knows.
+  const paths = state.colorMode === 'owners' && state.owners ? state.owners.risky.map((r) => r.path) : state.pkgs.list.map((p) => p.path);
+  state.view.setRings(paths.map((p) => d.layout.plates[d.plateOf.get(d.dirByPath.get(p))]).filter(Boolean)
     .map((pl) => ({ x: pl.x, y: pl.y + PLATE_H, z: pl.z, w: pl.w, d: pl.d })));
 }
 
@@ -1044,6 +1183,7 @@ async function scanInBackground(d, onProgress) {
   const key = scanKey(d);
   const hit = await idb.get(key);
   if (hit) return buildGraph(d, hit.files, hit.scanned, hit.total);
+  if (d.source === 'vscode') return scanImports(d, onProgress);
   const targets = scanTargets(d);
   const total = d.files.filter((f) => SCANNABLE.has(CATEGORIES[f.cat].name)).length;
   let w;
@@ -1062,7 +1202,8 @@ async function scanInBackground(d, onProgress) {
     };
     w.onerror = () => { finish(); scanImports(d, onProgress).then(resolve, reject); };
     w.postMessage({ paths: targets.map((f) => f.path), fileSet: [...d.fileSet], dirSet: [...d.dirSet], goModule: d.goModule || null,
-      repo: d.full, sha: d.sha, isPrivate: !!d.info.private, token: getToken(), apiBase: api.base });
+      repo: d.full, sha: d.sha, isPrivate: !!d.info.private, token: getToken(), apiBase: api.base,
+      files: d.source === 'local' && state.localSrc ? state.localSrc.files : null });
   });
 }
 
@@ -1147,7 +1288,7 @@ function renderList() {
 
 // ================================================================ guided tour
 function startTour(i = 0) {
-  if (!state.data || !state.stops.length) return;
+  if (!state.data || !tourStops().length) return;
   if (state.tl) stopTimelapse();
   stopFly();
   state.tour = { i: 0 };
@@ -1156,8 +1297,9 @@ function startTour(i = 0) {
   $('stage').classList.add('touring');
   tourGo(i);
 }
+const tourStops = () => (state.pr ? state.pr.stops : state.stops);
 function tourGo(i) {
-  const st = state.stops;
+  const st = tourStops();
   if (!state.tour) return;
   if (i >= st.length) { endTour(); toast('Tour finished. Happy exploring!'); return; }
   i = Math.max(0, i);
@@ -1506,8 +1648,9 @@ function runSearch() {
 }
 function drawResults(total) {
   results.replaceChildren();
+  const q = search.value.trim();
   if (!matches.length) {
-    results.append(el('li', { class: 'empty', role: 'option', 'aria-disabled': 'true' }, 'No files match'));
+    results.append(el('li', { class: 'empty', role: 'option', 'aria-disabled': 'true' }, 'No file names match'));
   } else {
     matches.forEach((i, k) => {
       const f = state.data.files[i];
@@ -1518,6 +1661,8 @@ function drawResults(total) {
     });
     if (total > matches.length) results.append(el('li', { class: 'empty', role: 'option', 'aria-disabled': 'true' }, `${(total - matches.length).toLocaleString()} more — keep typing`));
   }
+  if (q) results.append(el('li', { class: 'code-row', role: 'option', id: 'opt-code', onmousedown: (e) => { e.preventDefault(); runCodeSearch(q); } },
+    el('span', { class: 'r-name' }, icon('search'), `Search inside files for “${q}”`), el('span', { class: 'r-path' }, 'Shift+Enter · wrap in /slashes/ for a regular expression')));
   results.hidden = false;
   search.setAttribute('aria-expanded', 'true');
   search.setAttribute('aria-activedescendant', active >= 0 ? 'opt-' + active : '');
@@ -1543,7 +1688,10 @@ search.addEventListener('keydown', (e) => {
     e.preventDefault();
     active = (active + (e.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length;
     drawResults(matches.length);
-  } else if (e.key === 'Enter') { e.preventDefault(); choose(Math.max(active, 0)); }
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    if (e.shiftKey || !matches.length) runCodeSearch(search.value.trim()); else choose(Math.max(active, 0));
+  }
   else if (e.key === 'Escape') { search.value = ''; closeResults(); search.blur(); }
 });
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
@@ -1660,10 +1808,11 @@ function syncUrl(now) {
   clearTimeout(syncTimer);
   const run = () => {
     const d = state.data;
-    if (!d || $('app').hidden) return;
+    if (!d || $('app').hidden || !isGH()) return;
     const q = new URLSearchParams();
     q.set('repo', d.full);
     if (state.parsed && state.parsed.ref) q.set('ref', state.parsed.ref);
+    if (state.pr) q.set('pr', String(state.pr.number));
     const sel = state.selected && state.selected.kind === 'file' ? d.files[state.selected.index].path : null;
     if (sel) q.set('file', sel);
     if (state.colorMode !== 'lang') q.set('mode', state.colorMode);
@@ -1695,7 +1844,7 @@ async function applyLinkedView(p, d) {
 
 // ================================================================ pins + notes
 const pinKey = (full) => 'rc-pins:' + full.toLowerCase();
-const canSyncPins = () => !!(backend.url && getToken());
+const canSyncPins = () => !!(backend.url && getToken() && isGH());
 function loadPins(d) {
   try { state.pins = new Map((JSON.parse(store.get(pinKey(d.full)) || '[]')).map((p) => [p.path, { note: p.note || '', t: p.t || 0 }])); }
   catch { state.pins = new Map(); }
@@ -1828,6 +1977,601 @@ function bindKeyboardNav() {
   cv.addEventListener('focus', () => { if (!state.selected) announce('City focused. Use the arrow keys to move between buildings, Enter to zoom in, P to pin, Home to see everything, Escape to clear.'); });
 }
 
+// ================================================================ pull request mode
+async function loadPullRequest(parsed, force) {
+  const { owner, repo, pr: num } = parsed;
+  const base = `/repos/${owner}/${repo}/pulls/${num}`;
+  let p;
+  try {
+    p = (await gh(base, { fresh: true, force, map: (x) => ({
+      number: x.number, title: x.title, url: x.html_url, author: x.user && x.user.login, state: x.state, merged: !!x.merged_at, draft: !!x.draft,
+      base: x.base.ref, head: x.head.ref, headSha: x.head.sha, changed: x.changed_files, additions: x.additions, deletions: x.deletions,
+    }) })).data;
+  } catch (err) {
+    if (err instanceof UserError && /not found/i.test(err.title + err.message)) throw new UserError('Pull request not found', `${owner}/${repo} has no pull request #${num}, or it is private.`);
+    throw err;
+  }
+  const files = [];
+  const pages = Math.min(3, Math.ceil((p.changed || 1) / 100));
+  for (let page = 1; page <= pages; page++) {
+    const r = await gh(`${base}/files?per_page=100&page=${page}`, { fresh: true, force, map: (a) => a.map((f) => [f.filename, f.status, f.additions, f.deletions, f.previous_filename || null]) });
+    files.push(...r.data);
+    if (r.data.length < 100) break;
+  }
+  const r = await loadRepo(owner, repo, p.headSha, force);
+  const entries = treeEntries(r.tree);
+  const have = new Set(entries.map((e) => e.path));
+  const map = new Map();
+  const counts = { added: 0, modified: 0, renamed: 0, removed: 0 };
+  for (const [path, status, add, del, prev] of files) {
+    const st = status === 'changed' ? 'modified' : status;
+    map.set(path, { status: st, add, del, prev });
+    counts[st === 'copied' ? 'added' : st] = (counts[st === 'copied' ? 'added' : st] || 0) + 1;
+    if (st === 'removed' && !have.has(path)) entries.push({ type: 'blob', path, size: Math.max(200, del * 40), ghost: 'removed' });
+  }
+  const pr = { ...p, files: map, counts, truncated: p.changed > files.length, stops: [] };
+  pr.stops = reviewStops(pr);
+  return { ...r, ref: p.headSha.slice(0, 7), source: 'github', entries, pr };
+}
+
+// A sensible review order: the biggest source changes first, then tests, then config and docs, then removals.
+function reviewStops(pr) {
+  const rows = [...pr.files].map(([path, c]) => ({ path, ...c }));
+  const group = (x) => {
+    if (x.status === 'removed') return 4;
+    if (/(^|\/)(tests?|__tests__|spec|e2e)\/|\.(test|spec)\.[a-z]+$|_test\.(go|py)$/i.test(x.path)) return 2;
+    if (/\.(md|mdx|rst|txt|ya?ml|toml|json|lock|ini|cfg)$|(^|\/)\.[^/]+$/i.test(x.path)) return 3;
+    return 1;
+  };
+  const why = (x) => `${x.status === 'removed' ? 'Removed' : x.status === 'added' ? 'New file' : x.status === 'renamed' ? `Renamed from ${x.prev}` : 'Changed'} · +${x.add} −${x.del} lines`;
+  const titles = { 1: 'Main change', 2: 'Tests', 3: 'Config and docs', 4: 'Removed file' };
+  return rows.sort((a, b) => group(a) - group(b) || (b.add + b.del) - (a.add + a.del)).slice(0, 15)
+    .map((x) => ({ kind: 'file', path: x.path, title: titles[group(x)], why: why(x) }));
+}
+
+function prSection() {
+  const P = state.pr, d = state.data;
+  const c = P.counts;
+  const top = [...P.files].sort((a, b) => (b[1].add + b[1].del) - (a[1].add + a[1].del)).slice(0, 8);
+  const names = shortNames(top.map(([p]) => p));
+  return el('div', { class: 'section' },
+    kicker('Pull request #' + P.number, el('a', { class: 'link', href: P.url, target: '_blank', rel: 'noopener' }, 'Open on GitHub')),
+    el('h3', { class: 'subtitle' }, P.title),
+    el('div', { class: 'path' }, `${P.author || 'unknown'} · ${P.base} ← ${P.head}${P.merged ? ' · merged' : P.state === 'closed' ? ' · closed' : P.draft ? ' · draft' : ''}`),
+    el('div', { class: 'grid2' }, stat('Files changed', String(P.changed)), stat('Lines', `+${P.additions} −${P.deletions}`),
+      stat('Added', String(c.added || 0)), stat('Removed', String(c.removed || 0))),
+    el('button', { type: 'button', class: 'btn btn-primary wide', onclick: () => startTour(0) }, icon('compass'), `Review tour · ${plural(P.stops.length, 'stop')}`),
+    el('ul', { class: 'dep-list' }, top.map(([p, x]) => el('li', {}, el('button', { type: 'button', class: 'link', title: p, onclick: () => { const i = d.byPath.get(p); if (i != null) selectFile(i, true); } },
+      el('i', { class: 'swatch', style: `background:${PR_COLORS[x.status] || PR_COLORS.modified}` }), names.get(p), el('span', { class: 'muted' }, ` · +${x.add} −${x.del}`))))),
+    P.truncated ? el('p', { class: 'hint' }, `Showing the first ${P.files.size} of ${P.changed} changed files.`) : null,
+    el('p', { class: 'hint' }, 'Lit buildings were touched by this pull request; flat red outlines are files it deletes.'));
+}
+
+$('pr-btn').addEventListener('click', () => {
+  const pop = $('pr-pop'), open = pop.hidden;
+  pop.hidden = !open;
+  $('pr-btn').setAttribute('aria-expanded', String(open));
+  if (open) $('pr-input').focus();
+});
+document.addEventListener('mousedown', (e) => {
+  const pop = $('pr-pop');
+  if (!pop.hidden && !pop.contains(e.target) && !$('pr-btn').contains(e.target)) { pop.hidden = true; $('pr-btn').setAttribute('aria-expanded', 'false'); }
+});
+$('pr-pop').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const v = $('pr-input').value.trim().replace(/^#/, '');
+  const d = state.data;
+  const parsed = /^\d{1,7}$/.test(v) && d ? { owner: d.owner, repo: d.repo, pr: Number(v) } : parseRepo(v);
+  if (!parsed || !parsed.pr) { toast('Paste a pull request link (github.com/owner/repo/pull/123) or a number.'); return; }
+  $('pr-pop').hidden = true;
+  $('pr-input').value = '';
+  navigate(parsed);
+});
+
+// Status line for a file: PR change, change since last visit, removed ghost, code-search match.
+function fileBadges(f) {
+  const out = [];
+  const box = (level, tag, text) => el('div', { class: 'alert alert-' + level }, el('div', { class: 'alert-head' }, el('span', { class: 'level' }, tag), text));
+  if (f.ghost === 'removed') out.push(box('high', 'Removed', 'This pull request deletes this file'));
+  if (f.ghost === 'deleted') out.push(box('medium', 'Deleted', `Deleted since your last visit on ${fmtDate(state.changes.since)}`));
+  const pc = !f.ghost && state.pr && state.pr.files.get(f.path);
+  if (pc) out.push(box(pc.status === 'added' ? 'low' : 'medium', pc.status === 'added' ? 'Added' : pc.status === 'renamed' ? 'Renamed' : 'Changed', `+${pc.add} −${pc.del} lines in this pull request${pc.prev ? ` · was ${pc.prev}` : ''}`));
+  const c = !f.ghost && state.changes && state.changes.count ? state.changes : null;
+  if (c && c.added.has(f.path)) out.push(box('low', 'New', `Added since your last visit on ${fmtDate(c.since)}`));
+  if (c && c.grown.has(f.path)) { const [a, b] = c.grown.get(f.path); out.push(box('medium', 'Grew', `${formatBytes(a)} → ${formatBytes(b)} since ${fmtDate(c.since)}`)); }
+  if (c && c.shrunk.has(f.path)) { const [a, b] = c.shrunk.get(f.path); out.push(box('low', 'Shrank', `${formatBytes(a)} → ${formatBytes(b)} since ${fmtDate(c.since)}`)); }
+  const m = state.codeSearch && state.codeSearch.map && state.codeSearch.map.get(f.path);
+  if (m) out.push(el('div', { class: 'alert alert-low' }, el('div', { class: 'alert-head' }, el('span', { class: 'level' }, 'Match'), `“${state.codeSearch.query}” · ${plural(m.count, 'time')}, first on line ${m.line}`), el('code', { class: 'match-line' }, m.text)));
+  return out;
+}
+
+// ================================================================ what changed since your last visit
+const visitKey = (r) => 'visit:' + (r.source === 'github' ? `gh:${r.info.full_name.toLowerCase()}@${r.ref}` : `${r.source}:${r.info.full_name}`);
+function hashEntries(entries) {
+  let h = 2166136261;
+  for (const e of entries) {
+    const s = e.path + ':' + (e.size || 0) + ';';
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  }
+  return (h >>> 0).toString(36) + ':' + entries.length;
+}
+function diffFiles(oldFiles, since, entries) {
+  const old = new Map(oldFiles);
+  const now = new Set();
+  const added = new Set(), grown = new Map(), shrunk = new Map(), deleted = [];
+  for (const e of entries) {
+    now.add(e.path);
+    const s = e.size || 0;
+    if (!old.has(e.path)) { added.add(e.path); continue; }
+    const o = old.get(e.path), delta = s - o;
+    if (Math.abs(delta) < Math.max(64, o * 0.05)) continue;
+    (delta > 0 ? grown : shrunk).set(e.path, [o, s]);
+  }
+  for (const [p, s] of old) if (!now.has(p)) deleted.push([p, s]);
+  deleted.sort((a, b) => b[1] - a[1]);
+  return { since, added, grown, shrunk, deleted, count: added.size + grown.size + shrunk.size + deleted.length };
+}
+// Keeps one snapshot of the file list per repo in this browser. A change stays highlighted for 6 hours after it is first seen.
+async function visitDiff(r, entries) {
+  if (entries.length > 80000) return null;
+  const key = visitKey(r);
+  const ver = r.source === 'github' ? r.sha : hashEntries(entries);
+  const now = Date.now();
+  const files = entries.map((e) => [e.path, e.size || 0]);
+  let rec = null;
+  try { rec = await idb.get(key); } catch { return null; }
+  const save = (v) => { try { Promise.resolve(idb.set(key, v)).catch(() => {}); } catch { /* storage is optional */ } };
+  if (!rec || !Array.isArray(rec.files)) { save({ ver, at: now, files }); return null; }
+  if (rec.ver !== ver) {
+    const ch = diffFiles(rec.files, rec.at, entries);
+    save({ ver, at: now, files, prev: { files: rec.files, at: rec.at }, changedAt: now });
+    return ch;
+  }
+  if (rec.prev && now - rec.changedAt < 6 * 3600e3) return diffFiles(rec.prev.files, rec.prev.at, entries);
+  save({ ...rec, at: now });
+  return { since: rec.at, count: 0 };
+}
+function changesSection() {
+  const c = state.changes, d = state.data;
+  if (!c.count) return el('div', { class: 'section' }, kicker('Since your last visit'), el('p', { class: 'hint' }, `Nothing changed since ${fmtDate(c.since)}.`));
+  const rows = [...[...c.added].map((p) => [p, 'added']), ...[...c.grown.keys()].map((p) => [p, 'grown'])].slice(0, 8);
+  const names = shortNames(rows.map(([p]) => p));
+  return el('div', { class: 'section' },
+    kicker('Since your last visit', el('span', { class: 'mono muted' }, fmtDate(c.since))),
+    el('div', { class: 'grid2' }, stat('New', String(c.added.size)), stat('Grew', String(c.grown.size)), stat('Shrank', String(c.shrunk.size)), stat('Deleted', String(c.deleted.length))),
+    state.colorMode !== 'changes' ? el('button', { type: 'button', class: 'btn wide', onclick: async () => { if (await switchMode('changes')) renderPanel(); } }, icon('palette'), 'Highlight the changes') : null,
+    rows.length ? el('ul', { class: 'dep-list' }, rows.map(([p, k]) => el('li', {}, el('button', { type: 'button', class: 'link', title: p, onclick: () => { const i = d.byPath.get(p); if (i != null) selectFile(i, true); } },
+      el('i', { class: 'swatch', style: `background:${CHANGE_COLORS[k]}` }), names.get(p))))) : null);
+}
+
+// ================================================================ ownership
+const OTHER_OWNER = '#8B8F98';
+function computeOwners(d, h) {
+  const fileOwner = new Map(), total = new Map(), dirs = new Map();
+  for (const f of d.files) {
+    const e = h.per.get(f.path);
+    if (!e || !e.by || f.ghost) continue;
+    let best = null, bw = 0, sum = 0;
+    for (const [who, w] of e.by) { sum += w; total.set(who, (total.get(who) || 0) + w); if (w > bw) { bw = w; best = who; } }
+    fileOwner.set(f.path, { who: best, share: bw / sum });
+    // Roll the weights up into every parent folder.
+    const parts = f.path.split('/');
+    for (let k = 1; k < parts.length; k++) {
+      const dp = parts.slice(0, k).join('/');
+      let x = dirs.get(dp);
+      if (!x) dirs.set(dp, (x = { by: new Map(), edited: 0 }));
+      x.edited++;
+      for (const [who, w] of e.by) x.by.set(who, (x.by.get(who) || 0) + w);
+    }
+  }
+  const people = [...total].sort((a, b) => b[1] - a[1]);
+  const all = people.reduce((s, [, w]) => s + w, 0) || 1;
+  const color = new Map(people.slice(0, 9).map(([who], i) => [who, PKG_COLORS[i]]));
+  const risky = [];
+  for (const [path, x] of dirs) {
+    const dir = d.dirByPath.get(path);
+    if (!dir || x.edited < 4 || dir.count < 4) continue;
+    const arr = [...x.by].sort((a, b) => b[1] - a[1]);
+    const sum = arr.reduce((s, [, w]) => s + w, 0);
+    const share = arr[0][1] / sum;
+    if (share >= 0.8) risky.push({ path, who: arr[0][0], share, edited: x.edited, size: dir.size, files: dir.count });
+  }
+  risky.sort((a, b) => a.path.length - b.path.length);
+  const kept = [];
+  for (const r of risky) if (!kept.some((k) => r.path.startsWith(k.path + '/') && k.who === r.who)) kept.push(r);
+  kept.sort((a, b) => b.size - a.size);
+  return { fileOwner, color, risky: kept, people: people.map(([who, w]) => ({ who, share: w / all, color: color.get(who) || OTHER_OWNER })) };
+}
+function ownersSection() {
+  const o = state.owners, d = state.data;
+  const avatar = (who) => {
+    const a = state.history.avatars && state.history.avatars.get(who);
+    return a ? el('img', { class: 'avatar-sm', src: avatarUrl(a), alt: '', width: 18, height: 18 }) : el('i', { class: 'swatch' });
+  };
+  return el('div', { class: 'section' },
+    kicker('Ownership'),
+    el('ul', { class: 'owner-list' }, o.people.slice(0, 5).map((p) => el('li', {}, avatar(p.who), el('span', { class: 'grow' }, p.who),
+      el('i', { class: 'swatch', style: `background:${p.color}` }), el('span', { class: 'mono muted' }, Math.round(p.share * 100) + '%')))),
+    el('div', { class: 'kicker sub' }, 'Bus-factor risk', el('span', { class: 'mono muted' }, String(o.risky.length))),
+    o.risky.length ? el('ul', { class: 'dep-list' }, o.risky.slice(0, 8).map((r) => el('li', {},
+      el('button', { type: 'button', class: 'link', title: r.path, onclick: () => selectDir(d.dirByPath.get(r.path), true) }, icon('folder'), dirLabel(r.path),
+        el('span', { class: 'muted' }, ` · ${Math.round(r.share * 100)}% ${r.who}`)))))
+      : el('p', { class: 'hint' }, 'No folder depends on a single person. Nice.'),
+    el('p', { class: 'hint' }, 'A folder is flagged when one person made at least 80% of its recent changes. If they leave, nobody else knows it well.'),
+    state.colorMode !== 'owners' ? el('button', { type: 'button', class: 'btn wide', onclick: async () => { if (await switchMode('owners')) renderPanel(); } }, icon('users'), 'Colour by owner') : null);
+}
+
+// ================================================================ repo weather
+// Live CI status and open issues, drawn as sun, clouds, rain and storms over each district.
+const WEATHER_SVG = {
+  sun: '<svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="9" class="w-sun"/><g class="w-rays"><path d="M24 6v6M24 36v6M6 24h6M36 24h6M11.3 11.3l4.2 4.2M32.5 32.5l4.2 4.2M11.3 36.7l4.2-4.2M32.5 15.5l4.2-4.2"/></g></svg>',
+  cloud: '<svg viewBox="0 0 48 48"><circle cx="17" cy="17" r="7" class="w-sun"/><path class="w-cloud" d="M15 36a7 7 0 0 1-1-13.9A10 10 0 0 1 33 20a7 7 0 0 1 1 14z"/></svg>',
+  rain: '<svg viewBox="0 0 48 48"><path class="w-cloud" d="M13 29a7 7 0 0 1-1-13.9A10 10 0 0 1 31 13a7 7 0 0 1 1 14z"/><g class="w-drops"><path d="M16 33l-2 6M24 33l-2 6M32 33l-2 6"/></g></svg>',
+  storm: '<svg viewBox="0 0 48 48"><path class="w-cloud dark" d="M13 27a7 7 0 0 1-1-13.9A10 10 0 0 1 31 11a7 7 0 0 1 1 14z"/><path class="w-bolt" d="M25 25l-6 10h5l-3 9 9-12h-5l3-7z"/><g class="w-drops"><path d="M14 31l-2 6M36 31l-2 6"/></g></svg>',
+};
+const GENERIC = new Set(['src', 'lib', 'app', 'apps', 'test', 'tests', 'spec', 'internal', 'pkg', 'packages', 'utils', 'util', 'scripts', 'tools', 'build', 'dist', 'examples', 'example', 'misc', 'common', 'shared', '.github', 'source', 'main', 'code', 'files', 'data', 'types', 'bin']);
+let weatherTimer = null;
+function weatherDistricts(d) {
+  let list;
+  if (state.pkgs && state.pkgs.list.length >= 2) list = state.pkgs.list.map((p) => ({ path: p.path, names: [p.name.replace(/^@[^/]+\//, ''), p.path.split('/').pop()] }));
+  else list = [...d.root.dirs.values()].map((x) => ({ path: x.path, names: [x.name] }));
+  list = list.map((x) => ({ ...x, dir: d.dirByPath.get(x.path) })).filter((x) => x.dir && !x.dir.path.startsWith('.')).sort((a, b) => b.dir.size - a.dir.size).slice(0, 14);
+  for (const x of list) x.res = [...new Set(x.names.map((n) => n.toLowerCase()).filter((n) => n.length >= 3 && !GENERIC.has(n)))].map((n) => new RegExp(`(^|[^a-z0-9_-])${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9_-]|$)`, 'i'));
+  return list;
+}
+async function fetchWeather(d, force) {
+  const [ci, issues] = await Promise.all([
+    gh(`/repos/${d.owner}/${d.repo}/commits/${encodeURIComponent(d.info.default_branch || d.ref)}/check-runs?per_page=100`, { fresh: true, force, map: (x) => (x.check_runs || []).map((c) => [c.name, c.status, c.conclusion]) }).then((r) => r.data).catch(() => null),
+    gh(`/repos/${d.owner}/${d.repo}/issues?state=open&per_page=100&sort=updated`, { fresh: true, force, map: (a) => a.filter((i) => !i.pull_request).map((i) => ({
+      n: i.number, title: i.title, url: i.html_url, labels: (i.labels || []).map((l) => (typeof l === 'string' ? l : l.name)), body: (i.body || '').slice(0, 4000),
+    })) }).then((r) => r.data),
+  ]);
+  const runs = ci || [];
+  const failed = runs.filter(([, s, c]) => s === 'completed' && ['failure', 'timed_out', 'startup_failure'].includes(c));
+  const running = runs.filter(([, s]) => s !== 'completed');
+  const ciState = !ci ? 'unknown' : !runs.length ? 'none' : failed.length ? 'failing' : running.length ? 'running' : 'passing';
+  const districts = weatherDistricts(d).map((x) => ({ ...x, issues: [], bugs: 0 }));
+  let unmatched = 0;
+  for (const is of issues) {
+    const text = `${is.title}\n${is.labels.join(' ')}\n${is.body}`;
+    const hit = new Set();
+    for (const x of districts) if (x.res.some((re) => re.test(text))) hit.add(x);
+    for (const m of is.body.matchAll(/[\w@.-]+(?:\/[\w@.-]+)+\.[a-z0-9]{1,6}/gi)) {
+      const p = m[0].replace(/^\.?\//, '');
+      if (d.fileSet.has(p)) for (const x of districts) if (p.startsWith(x.path + '/')) hit.add(x);
+    }
+    const bug = is.labels.some((l) => /bug|crash|regression|broken/i.test(l));
+    for (const x of hit) { x.issues.push(is); if (bug) x.bugs++; }
+    if (!hit.size) unmatched++;
+  }
+  for (const x of districts) {
+    const score = x.issues.length + x.bugs;
+    x.sky = score === 0 ? 'sun' : score <= 2 ? 'cloud' : score <= 5 ? 'rain' : 'storm';
+  }
+  return { ci: ciState, failed: failed.map(([n]) => n), running: running.length, total: runs.length, issues: issues.length, full: issues.length === 100, unmatched, districts, at: Date.now() };
+}
+async function toggleWeather() {
+  if (state.weather) { stopWeather(); renderPanel(); return; }
+  const d = state.data;
+  if (!d || !isGH()) return;
+  if (rate.remaining != null && rate.remaining < 4) { toast('Out of GitHub requests for now. Add a token for live weather.'); return; }
+  $('weather-btn').setAttribute('aria-pressed', 'true');
+  progress('Checking the weather…');
+  try {
+    const w = await fetchWeather(d, false);
+    if (state.data !== d) return;
+    state.weather = w;
+    drawWeather();
+    renderPanel();
+    announce(`Weather on: CI ${w.ci}, ${plural(w.issues, 'open issue')}.`);
+    clearInterval(weatherTimer);
+    weatherTimer = setInterval(async () => {
+      if (document.visibilityState !== 'visible' || state.data !== d || !state.weather) return;
+      try { state.weather = await fetchWeather(d, true); drawWeather(); if (!state.selected) renderPanel(); } catch { /* keep the last forecast */ }
+    }, 3 * 60 * 1000);
+  } catch (err) {
+    $('weather-btn').setAttribute('aria-pressed', 'false');
+    toast(err instanceof UserError ? `${err.title}. ${err.message}` : 'Could not read the weather.');
+  } finally { progress(null); }
+}
+function stopWeather() {
+  clearInterval(weatherTimer); weatherTimer = null;
+  state.weather = null;
+  $('weather-layer').replaceChildren();
+  $('weather-banner').hidden = true;
+  $('weather-btn').setAttribute('aria-pressed', 'false');
+  $('stage').classList.remove('ci-failing');
+  if (state.view) state.view.onDraw = null;
+}
+function drawWeather() {
+  const w = state.weather, d = state.data;
+  if (!w || !d) return;
+  const layer = $('weather-layer');
+  layer.replaceChildren();
+  const ciText = { passing: 'CI passing', failing: `CI failing${w.failed.length ? ': ' + w.failed.slice(0, 2).join(', ') : ''}`, running: 'CI running', none: 'No CI checks', unknown: 'CI status unavailable' }[w.ci];
+  const b = $('weather-banner');
+  b.className = 'weather-banner ci-' + w.ci;
+  b.replaceChildren(el('span', { class: 'dot' }), el('strong', {}, ciText), el('span', { class: 'muted' }, ` · ${w.full ? '100+' : w.issues} open issues · updated ${new Date(w.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`));
+  b.hidden = false;
+  $('stage').classList.toggle('ci-failing', w.ci === 'failing');
+  const items = w.districts.map((x) => {
+    const pl = d.layout.plates[d.plateOf.get(x.dir)];
+    const node = el('button', { type: 'button', class: 'wx wx-' + x.sky, tabindex: '-1', title: `${dirLabel(x.path)}: ${plural(x.issues.length, 'open issue')}`, onclick: () => selectDir(x.dir, true) });
+    node.innerHTML = WEATHER_SVG[x.sky]; // fixed markup, no user data
+    if (x.issues.length) node.append(el('span', { class: 'wx-n' }, String(x.issues.length)));
+    layer.append(node);
+    return { node, pl };
+  });
+  const place = () => {
+    for (const { node, pl } of items) {
+      const p = pl && state.view.project(pl.x + pl.w / 2, pl.y + Math.min(d.layout.maxH * 0.8, 12) + 2, pl.z + pl.d / 2);
+      node.hidden = !p;
+      if (p) node.style.transform = `translate(${p.x - 22}px, ${p.y - 22}px)`;
+    }
+  };
+  state.view.onDraw = place;
+  place();
+}
+function weatherSection() {
+  const w = state.weather;
+  const rows = [...w.districts].sort((a, b) => b.issues.length - a.issues.length);
+  const label = { sun: 'Sunny', cloud: 'Cloudy', rain: 'Rain', storm: 'Storm' };
+  return el('div', { class: 'section' },
+    kicker('Repo weather', el('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Turn weather off', onclick: () => { stopWeather(); renderPanel(); } }, icon('close'))),
+    el('p', { class: 'hint' }, `${w.ci === 'failing' ? 'The build is failing, so the sky is dark. ' : ''}Each district's weather comes from the open issues that mention it: more issues and bug reports mean worse weather. Refreshes every 3 minutes.`),
+    el('ul', { class: 'dep-list' }, rows.map((x) => el('li', {},
+      el('button', { type: 'button', class: 'link', title: x.path, onclick: () => selectDir(x.dir, true) }, el('span', { class: 'wx-mini wx-' + x.sky, 'aria-hidden': 'true' }), dirLabel(x.path),
+        el('span', { class: 'muted' }, ` · ${label[x.sky]}${x.issues.length ? ` · ${plural(x.issues.length, 'issue')}` : ''}`)),
+      x.issues.length ? el('ul', { class: 'issue-list' }, x.issues.slice(0, 3).map((is) => el('li', {}, el('a', { href: is.url, target: '_blank', rel: 'noopener' }, `#${is.n} ${is.title}`)))) : null))),
+    w.unmatched ? el('p', { class: 'hint' }, `${plural(w.unmatched, 'issue')} could not be tied to a district.`) : null);
+}
+$('weather-btn').addEventListener('click', toggleWeather);
+
+// ================================================================ first-visit hints (shown once)
+const HINTS = [
+  { sel: '#city', title: 'Every building is a file', text: 'Plates are folders, height is file size. Drag to orbit, scroll to zoom, click to inspect.' },
+  { sel: '#color-mode', title: 'Change what colour means', text: 'Language, hotspots, ownership, risk, changes since your last visit and more.' },
+  { sel: '#search', title: 'Find anything', text: 'Type to find files. Press Shift+Enter to search inside the code itself.' },
+];
+let hintIdx = -1;
+function showHintsOnce() {
+  if (store.get('rc-hints') || isVSCode || hintIdx >= 0) return;
+  setTimeout(() => { if (state.data && !$('app').hidden) showHint(0); }, 900);
+}
+function showHint(i) {
+  const coach = $('coach');
+  if (i >= HINTS.length) { hideHints(); return; }
+  hintIdx = i;
+  const h = HINTS[i], t = document.querySelector(h.sel);
+  if (!t) { hideHints(); return; }
+  $('coach-step').textContent = `${i + 1} of ${HINTS.length}`;
+  $('coach-title').textContent = h.title;
+  $('coach-text').textContent = h.text;
+  $('coach-next').textContent = i === HINTS.length - 1 ? 'Got it' : 'Next';
+  coach.hidden = false;
+  const r = t.getBoundingClientRect(), cw = coach.offsetWidth, ch = coach.offsetHeight;
+  let x, y;
+  if (h.sel === '#city') { x = r.left + r.width / 2 - cw / 2; y = r.top + r.height / 2 - ch / 2; coach.dataset.arrow = 'none'; }
+  else { x = Math.min(Math.max(8, r.left), innerWidth - cw - 8); y = r.bottom + 10; coach.dataset.arrow = 'up'; if (y + ch > innerHeight - 8) { y = r.top - ch - 10; coach.dataset.arrow = 'down'; } }
+  coach.style.left = Math.max(8, x) + 'px';
+  coach.style.top = Math.max(8, y) + 'px';
+  $('coach-next').focus({ preventScroll: true });
+}
+function hideHints() {
+  if (hintIdx >= 0) store.set('rc-hints', '1');
+  hintIdx = -1;
+  $('coach').hidden = true;
+}
+$('coach-next').addEventListener('click', () => showHint(hintIdx + 1));
+$('coach-skip').addEventListener('click', hideHints);
+$('coach').addEventListener('keydown', (e) => { if (e.key === 'Escape') hideHints(); });
+
+// ================================================================ error monitoring (optional; off unless a DSN is set in config.js)
+function initSentry() {
+  if (!SENTRY_DSN || isVSCode) return;
+  const scrub = (u) => { try { const x = new URL(u); x.hash = ''; for (const k of [...x.searchParams.keys()]) if (/token|key|code|secret/i.test(k)) x.searchParams.set(k, '[removed]'); return x.toString(); } catch { return u; } };
+  import('./vendor/sentry/sentry.min.js').then((S) => {
+    S.init({
+      dsn: SENTRY_DSN, sendDefaultPii: false, tracesSampleRate: 0, release: 'repo-city',
+      beforeSend(ev) {
+        if (ev.request && ev.request.url) ev.request.url = scrub(ev.request.url);
+        if (ev.request) { delete ev.request.headers; delete ev.request.cookies; }
+        return ev;
+      },
+      beforeBreadcrumb(b) { if (b.data && b.data.url) b.data.url = scrub(b.data.url); return b; },
+    });
+    S.setTag('source', 'web');
+  }).catch(() => { /* monitoring is optional */ });
+}
+
+// ================================================================ VS Code extension host
+let vscodeApi = null, vsSeq = 0, vsVersion = 0;
+const vsPending = new Map();
+function vscodeRead(path) {
+  return new Promise((res, rej) => {
+    const id = ++vsSeq;
+    vsPending.set(id, { res, rej });
+    vscodeApi.postMessage({ type: 'read', id, path });
+    setTimeout(() => { if (vsPending.has(id)) { vsPending.delete(id); rej(new Error('timeout')); } }, 20000);
+  });
+}
+function vscodeOpen(path) { if (vscodeApi) vscodeApi.postMessage({ type: 'open', path }); }
+async function openWorkspaceTree(m) {
+  if (!appShell()) return;
+  const prev = state.data && state.data.source === 'vscode' ? {
+    pose: state.view.getPose(), mode: state.colorMode,
+    sel: state.selected && state.selected.kind === 'file' ? state.data.files[state.selected.index].path : null,
+  } : null;
+  const id = ++state.loadId;
+  resetForLoad();
+  state.localSrc = null;
+  if (!prev) setLoading(`Reading ${m.name}…`);
+  const entries = m.files.map(([path, size]) => ({ type: 'blob', path, size }));
+  const info = { full_name: m.name, name: m.name, owner: { login: 'vscode' }, html_url: '', stargazers_count: 0, language: null, license: null, private: true, local: true,
+    description: 'Your VS Code workspace. The city updates as you save, create and delete files.' };
+  try {
+    await buildCity(id, { source: 'vscode', info, ref: 'workspace', sha: 'vscode-' + (++vsVersion), entries, tree: { truncated: !!m.truncated, files: m.files }, cached: false, cachedAt: Date.now(), read: vscodeRead });
+    if (id !== state.loadId || !prev) return;
+    state.view.setPose(prev.pose, false);
+    if (['lang', 'kind', 'alerts', 'changes', 'package'].includes(prev.mode) && (await switchMode(prev.mode))) renderPanel();
+    if (prev.sel && state.data.byPath.has(prev.sel)) selectFile(state.data.byPath.get(prev.sel), false);
+  } catch (err) { if (id === state.loadId) showError(err); }
+}
+function startVSCode() {
+  document.documentElement.classList.add('in-vscode');
+  // Follow the editor's colour theme.
+  const syncTheme = () => setTheme(document.body.classList.contains('vscode-light') || document.body.classList.contains('vscode-high-contrast-light') ? 'light' : 'dark', false);
+  syncTheme();
+  new MutationObserver(syncTheme).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  vscodeApi = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : null;
+  if (!vscodeApi || !appShell()) return;
+  setLoading('Reading your workspace…');
+  window.addEventListener('message', (e) => {
+    const m = e.data || {};
+    if (m.type === 'tree' && Array.isArray(m.files)) openWorkspaceTree(m);
+    else if (m.type === 'file' && vsPending.has(m.id)) { const p = vsPending.get(m.id); vsPending.delete(m.id); if (typeof m.text === 'string') p.res(m.text); else p.rej(new Error(m.error || 'unreadable')); }
+    else if (m.type === 'focus' && state.data && state.data.byPath.has(m.path)) { const i = state.data.byPath.get(m.path); if (!state.selected || state.selected.index !== i) selectFile(i, true); }
+  });
+  vscodeApi.postMessage({ type: 'ready' });
+}
+
+// ================================================================ showcase gallery (pre-rendered cities)
+async function loadGallery() {
+  try {
+    const res = await fetch('gallery/gallery.json', { cache: 'no-cache' });
+    if (!res.ok) return;
+    const g = await res.json();
+    if (!Array.isArray(g.items) || !g.items.length) return;
+    $('gallery-grid').replaceChildren(...g.items.map((it) => el('a', { class: 'gallery-card', href: '?repo=' + it.repo, onclick: (e) => { if (e.metaKey || e.ctrlKey) return; e.preventDefault(); navigate(parseRepo(it.repo)); } },
+      el('img', { src: 'gallery/' + it.image, alt: `3D city of ${it.repo}`, loading: 'lazy', width: 640, height: 400 }),
+      el('div', { class: 'gallery-meta' }, el('strong', {}, it.repo), el('span', { class: 'muted' }, it.blurb),
+        el('span', { class: 'mono muted small' }, `${Number(it.files).toLocaleString()} files · ${it.language}`)))));
+    $('gallery').hidden = false;
+  } catch { /* gallery is optional */ }
+}
+
+// ================================================================ search inside code
+let grepWorker = null;
+function codeSearchTargets(d) {
+  const max = d.info.local ? 25000 : d.info.private ? 400 : 3000;
+  return d.files.filter((f) => !f.ghost && KINDS[f.kind].id !== 'assets' && f.size > 0 && f.size < 1_000_000)
+    .sort((a, b) => a.depth - b.depth || a.path.localeCompare(b.path)).slice(0, max);
+}
+async function grepMainThread(d, paths, re, onProgress) {
+  const results = [];
+  let done = 0;
+  for (const p of paths) {
+    try {
+      const text = await readOf(d)(p);
+      re.lastIndex = 0;
+      let count = 0, first = -1, m;
+      while ((m = re.exec(text)) && count < 1000) { if (first < 0) first = m.index; count++; if (m[0] === '') re.lastIndex++; }
+      if (count) {
+        const start = text.lastIndexOf('\n', first) + 1, end = text.indexOf('\n', first);
+        results.push({ path: p, count, line: text.slice(0, first).split('\n').length, text: text.slice(start, end < 0 ? undefined : end).trim().slice(0, 160) });
+      }
+    } catch { /* skip */ }
+    if (++done % 25 === 0) onProgress(done, paths.length, results.length);
+  }
+  results.sort((a, b) => b.count - a.count || a.path.localeCompare(b.path));
+  return { results, total: results.reduce((s, r) => s + r.count, 0), searched: done };
+}
+async function runCodeSearch(q) {
+  const d = state.data;
+  if (!d || !q || state.tl) return;
+  closeResults();
+  search.blur();
+  const regex = /^\/.+\/$/.test(q);
+  const query = regex ? q.slice(1, -1) : q;
+  if (d.info.private && !d.info.local && !getToken()) { toast('Add a token to search inside a private repo.'); return; }
+  const targets = codeSearchTargets(d);
+  const prevMode = state.codeSearch ? state.codeSearch.prevMode : state.colorMode;
+  state.codeSearch = { query: q, busy: true, results: [], total: 0, searched: 0, of: targets.length, prevMode, map: new Map() };
+  if (state.tab !== 'details') setTab('details');
+  if (state.selected) clearSelection(); else renderPanel();
+  const onProgress = (done, of, found) => progress(`Searching ${done.toLocaleString()} of ${of.toLocaleString()} files · ${found} with matches`, cancelCodeSearch);
+  progress('Searching inside files…', cancelCodeSearch);
+  const finish = (res) => {
+    if (state.data !== d || !state.codeSearch || state.codeSearch.query !== q) return;
+    Object.assign(state.codeSearch, res, { busy: false, map: new Map(res.results.map((r) => [r.path, r])), maxCount: res.results.reduce((m, r) => Math.max(m, r.count), 1) });
+    applySourceGates();
+    progress(null);
+    setColorMode('search');
+    applyColors();
+    renderPanel();
+    announce(`Found “${q}” in ${plural(res.results.length, 'file')}.`);
+  };
+  try {
+    if (d.source === 'vscode') {
+      const re = new RegExp(regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+      finish(await grepMainThread(d, targets.map((f) => f.path), re, onProgress));
+      return;
+    }
+    if (!grepWorker) grepWorker = new Worker(new URL('./grep-worker.js', import.meta.url), { type: 'module' });
+    grepWorker.onmessage = (e) => {
+      const m = e.data;
+      if (m.type === 'progress') onProgress(m.done, m.of, m.found);
+      else if (m.type === 'error') { progress(null); toast(m.message); state.codeSearch = null; renderPanel(); }
+      else if (m.type === 'done') finish(m);
+    };
+    grepWorker.postMessage({ type: 'search', query, regex, caseSensitive: false, paths: targets.map((f) => f.path),
+      source: { kind: d.source, repo: d.full, sha: d.sha, isPrivate: !!d.info.private, token: getToken(), apiBase: api.base, files: d.source === 'local' && state.localSrc ? state.localSrc.files : null } });
+  } catch (err) {
+    progress(null);
+    toast('Could not search inside the files.');
+    console.error(err);
+  }
+}
+function cancelCodeSearch() {
+  if (grepWorker) grepWorker.postMessage({ type: 'cancel' });
+  progress(null);
+  if (state.codeSearch && state.codeSearch.busy) { state.codeSearch = null; renderPanel(); toast('Search stopped'); }
+}
+function clearCodeSearch() {
+  const prev = state.codeSearch ? state.codeSearch.prevMode : 'lang';
+  state.codeSearch = null;
+  applySourceGates();
+  setColorMode(prev && prev !== 'search' ? prev : 'lang');
+  applyColors();
+  renderPanel();
+}
+function codeSearchSection() {
+  const C = state.codeSearch, d = state.data;
+  if (!C) return null;
+  if (C.busy) return el('div', { class: 'section' }, kicker('Code search'), el('p', { class: 'hint' }, `Looking for “${C.query}” in ${plural(C.of, 'file')}…`));
+  const names = shortNames(C.results.slice(0, 40).map((r) => r.path));
+  return el('div', { class: 'section' },
+    kicker('Code search', el('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Clear code search', onclick: clearCodeSearch }, icon('close'))),
+    el('p', { class: 'hint' }, C.results.length ? `“${C.query}”: ${plural(C.total, 'match')} in ${plural(C.results.length, 'file')} (searched ${C.searched.toLocaleString()} files). Matching buildings are lit up.` : `No matches for “${C.query}” in ${C.searched.toLocaleString()} files.`),
+    C.results.length ? el('ul', { class: 'match-list' }, C.results.slice(0, 40).map((r) => el('li', {},
+      el('button', { type: 'button', class: 'match', title: r.path, onclick: () => selectFile(d.byPath.get(r.path), true) },
+        el('span', { class: 'match-head' }, el('strong', {}, names.get(r.path)), el('span', { class: 'mono muted' }, `${r.count}× · line ${r.line}`)),
+        el('code', { class: 'match-line' }, r.text))))) : null,
+    C.results.length > 40 ? el('p', { class: 'hint' }, `…and ${C.results.length - 40} more files`) : null);
+}
+
+// ================================================================ local folders (drag and drop or picker)
+$('local-input').addEventListener('change', async (e) => {
+  const r = await fromFileList(e.target.files);
+  e.target.value = '';
+  openLocal(r);
+});
+document.querySelectorAll('[data-open-local]').forEach((b) => b.addEventListener('click', () => $('local-input').click()));
+let dragDepth = 0;
+const hasFiles = (e) => [...(e.dataTransfer && e.dataTransfer.types || [])].includes('Files');
+window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; $('drop-zone').hidden = false; });
+window.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+window.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $('drop-zone').hidden = true; });
+window.addEventListener('drop', async (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  $('drop-zone').hidden = true;
+  toast('Reading the folder…');
+  openLocal(await fromDrop(e.dataTransfer.items));
+});
+
 // ================================================================ go
 renderAccount();
-route();
+initSentry();
+if (isVSCode) startVSCode(); else { route(); loadGallery(); }

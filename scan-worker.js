@@ -5,11 +5,13 @@ import { findImports } from './deps.js';
 const enc = (p) => p.split('/').map(encodeURIComponent).join('/');
 
 self.onmessage = async (e) => {
-  const { paths, fileSet, dirSet, goModule, repo, sha, isPrivate, token, apiBase } = e.data;
+  // `local` is a Map of path -> File when the folder came from the user's computer (never uploaded).
+  const { paths, fileSet, dirSet, goModule, repo, sha, isPrivate, token, apiBase, files: local } = e.data;
   const files = new Set(fileSet), dirs = new Set(dirSet);
   const out = {};
   let next = 0, done = 0;
   const read = async (p) => {
+    if (local) { const f = local.get(p); if (!f) throw new Error('missing'); return f.text(); }
     if (!isPrivate) {
       const r = await fetch(`https://raw.githubusercontent.com/${repo}/${sha}/${enc(p)}`);
       if (!r.ok) throw new Error('raw ' + r.status);

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>About · Repo City</title>
+<meta name="description" content="What Repo City is, how it works and who makes it.">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%237AA2FF' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M12 2 21 7v10l-9 5-9-5V7z'/%3E%3Cpath d='M12 12 21 7M12 12v10M12 12 3 7'/%3E%3C/svg%3E">
+<script src="theme-boot.js"></script>
+<link rel="stylesheet" href="vendor/fonts/fonts.css">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "b82b4e5105e0435ea8fb6f83e4e040d9"}'></script>
+</head>
+<body class="doc-page">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="topbar">
+  <a class="brand" href="./"><svg class="ic brand-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 21 7v10l-9 5-9-5V7z"/><path d="M12 12 21 7M12 12v10M12 12 3 7"/></svg><span>Repo City</span></a>
+  <nav class="nav" aria-label="Pages"><a href="about.html" aria-current="page">About</a><a href="faq.html">FAQ</a><a href="privacy.html">Privacy</a><a href="terms.html">Terms</a><a class="btn btn-primary" href="./">Open the app</a></nav>
+</header>
+<main id="main" class="doc">
+
+<h1>About Repo City</h1>
+<p class="lede-doc">Repo City turns a codebase into a 3D city you can explore. Folders become districts and files become buildings: taller means bigger, and the colour shows the language.</p>
+<h2>Why</h2>
+<p>A file tree hides the shape of a project. Seeing it as a city shows at a glance where the big, busy and risky parts are. It helps new teammates find their way, reviewers understand a change, and maintainers spot problems early.</p>
+<h2>What it can do</h2>
+<ul>
+<li><strong>Explore</strong> any public GitHub repository, a private one with a token, or a folder on your own computer.</li>
+<li><strong>Start here:</strong> a guided tour of the entry points, for anyone new to a codebase.</li>
+<li><strong>Health checks:</strong> hotspots, refactoring candidates, unused files, import cycles, risky files and vulnerable dependencies.</li>
+<li><strong>Review:</strong> pull request mode, changes since your last visit, ownership and bus-factor risks, and live "repo weather".</li>
+<li><strong>Share:</strong> deep links, PNG export, reports in Markdown or PDF, and README badges.</li>
+</ul>
+<h2>How it works</h2>
+<p>Everything runs in your browser. Repo City reads the file list from GitHub's public API, or from the folder you pick, and draws the city with <a href="https://threejs.org">three.js</a>. An optional backend adds sign-in, short links and weekly watch emails. See the <a href="privacy.html">privacy page</a> for exactly what goes where.</p>
+<h2>Open source</h2>
+<p>Repo City is free and open source under the MIT licence. The code, the issue tracker and the browser and VS Code extensions are on <a href="https://github.com/sooforce/repo-city">GitHub</a>. Ideas and bug reports are welcome.</p>
+<h2>Credits</h2>
+<p>Built by <a href="https://github.com/sooforce">sooforce</a>. It uses three.js (MIT), the Inter, JetBrains Mono and Space Grotesk fonts (SIL Open Font License) and the <a href="https://osv.dev">OSV</a> vulnerability database.</p>
+
+</main>
+<footer class="footer"><a href="about.html">About</a> · <a href="faq.html">FAQ</a> · <a href="privacy.html">Privacy</a> · <a href="terms.html">Terms</a> · <a href="https://github.com/sooforce/repo-city">Source on GitHub</a> · MIT licence</footer>
+</body>
+</html>

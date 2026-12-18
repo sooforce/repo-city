@@ -29,9 +29,16 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npx playwright install --with-deps chromium
-      - name: Browser tests (site as published, CSP on, GitHub mocked)
+      - name: Browser and accessibility tests (site as published, CSP on, GitHub mocked, axe-core)
         working-directory: tests
         run: npx playwright test
+      - name: Package the VS Code extension
+        run: vscode-extension/build.sh
+      - name: Keep the VS Code extension
+        uses: actions/upload-artifact@v4
+        with:
+          name: repo-city-vscode
+          path: vscode-extension/*.vsix
       - name: Keep failure details
         if: failure()
         uses: actions/upload-artifact@v4

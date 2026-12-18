@@ -183,3 +183,99 @@ test('phone layout', async ({ browser }) => {
   expect(box.height).toBeLessThan(80);
   await ctx.close();
 });
+
+// ---------------------------------------------------------------- new features
+test('local folder: opens without uploading, skips dependencies, shows changes on the next visit, searches code', async ({ page }) => {
+  await mockAll(page);
+  await page.goto('/');
+  await page.setInputFiles('#local-input', new URL('./fixtures/v1/shop', import.meta.url).pathname);
+  await loaded(page);
+  await expect(page).toHaveURL(/local=shop/);
+  await expect(page.locator('#repo-ref')).toHaveText('local folder');
+  const panel = page.locator('#panel-body');
+  await expect(panel).toContainText('Local folder');
+  await expect(page.locator('#stats')).toContainText('5 files'); // node_modules skipped
+  await expect(page.locator('#tl-btn')).toBeHidden();
+  await expect(page.locator('#weather-btn')).toBeHidden();
+  // Code search inside the folder
+  await page.fill('#search', 'useAuth');
+  await page.keyboard.press('Shift+Enter');
+  await expect(panel).toContainText('Code search');
+  await expect(panel).toContainText('in 2 files');
+  await expect(page.locator('#color-mode')).toHaveValue('search');
+  // Open the newer copy of the same folder: changes since the last visit
+  await page.setInputFiles('#local-input', new URL('./fixtures/v2/shop', import.meta.url).pathname);
+  await loaded(page);
+  await expect(page.locator('#color-mode')).toHaveValue('changes');
+  await expect(panel).toContainText('Since your last visit');
+  await expect(panel.locator('.stat', { hasText: 'New' })).toContainText('1');
+  await expect(panel.locator('.stat', { hasText: 'Grew' })).toContainText('1');
+  await expect(panel.locator('.stat', { hasText: 'Deleted' })).toContainText('1');
+  // Reloading a local link does not reopen the folder
+  await page.reload();
+  await expect(page.locator('#landing')).toBeVisible();
+});
+
+test('pull request mode: changed files light up, removed files are ghosts, review tour', async ({ page }) => {
+  await mockAll(page);
+  await page.goto('/');
+  await page.fill('#repo-input', 'https://github.com/acme/storefront/pull/7');
+  await page.click('#repo-form button[type=submit]');
+  await loaded(page);
+  await expect(page).toHaveURL(/pr=7/);
+  await expect(page.locator('#repo-ref')).toHaveText('PR #7');
+  await expect(page.locator('#color-mode')).toHaveValue('pr');
+  const panel = page.locator('#panel-body');
+  await expect(panel).toContainText('Pull request #7');
+  await expect(panel).toContainText('Add checkout feature');
+  await expect(page.locator('#start-btn')).toContainText('Review tour');
+  await page.click('#start-btn');
+  await expect(page.locator('#tour-title')).toHaveText('Main change');
+  await expect(page.locator('#tour-path')).toHaveText('src/new/checkout.ts');
+  await page.click('#tour-next'); await page.click('#tour-next');
+  await expect(page.locator('#tour-title')).toHaveText('Removed file');
+  await expect(panel).toContainText('This pull request deletes this file');
+  await page.keyboard.press('Escape');
+});
+
+test('ownership map and bus-factor folders', async ({ page }) => {
+  await mockAll(page);
+  await page.goto('/?repo=acme/storefront');
+  await loaded(page);
+  await page.selectOption('#color-mode', 'owners');
+  await idle(page);
+  const panel = page.locator('#panel-body');
+  await expect(panel).toContainText('Ownership');
+  await expect(panel).toContainText('alice');
+  await expect(panel).toContainText('Bus-factor risk');
+  await expect(panel).toContainText('% alice');
+});
+
+test('repo weather: CI status and issues over districts', async ({ page }) => {
+  await mockAll(page);
+  await page.goto('/?repo=acme/storefront');
+  await loaded(page);
+  await page.click('#weather-btn');
+  await expect(page.locator('#weather-banner')).toContainText('CI failing: test');
+  await expect(page.locator('#weather-banner')).toContainText('3 open issues');
+  await expect(page.locator('#weather-layer .wx').first()).toBeAttached();
+  await expect(page.locator('#panel-body')).toContainText('Repo weather');
+  await page.click('#weather-btn');
+  await expect(page.locator('#weather-banner')).toBeHidden();
+});
+
+test('first-visit hints show once', async ({ page }) => {
+  await mockAll(page, { hints: true });
+  await page.goto('/?repo=acme/storefront');
+  await loaded(page);
+  await expect(page.locator('#coach')).toBeVisible();
+  await expect(page.locator('#coach-step')).toHaveText('1 of 3');
+  await page.click('#coach-next'); await page.click('#coach-next');
+  await expect(page.locator('#coach-next')).toHaveText('Got it');
+  await page.click('#coach-next');
+  await expect(page.locator('#coach')).toBeHidden();
+  await page.reload();
+  await loaded(page);
+  await page.waitForTimeout(1500);
+  await expect(page.locator('#coach')).toBeHidden();
+});

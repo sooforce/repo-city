@@ -12,7 +12,7 @@ Everything runs in the browser with [three.js](https://threejs.org). There is no
 
 - **3D city** you can orbit, pan and zoom. Hover a building to see the file; click it for details and a link to GitHub. Click a plate to inspect a folder.
 - **Import arcs.** Click a file to read it and draw arcs to every file it imports. Works for JS/TS, Python, Go, Rust, CSS/SCSS, C/C++, Java/Kotlin, HTML and Markdown links.
-- **Colour modes:** language, file kind (code, tests, docs, config, assets), activity (hotspots) and last change.
+- **Colour modes:** language, file kind (code, tests, docs, config, assets), activity (hotspots), last change, risk, package, risky files, vulnerable imports, unused files, import cycles, ownership, changes since your last visit, pull request and code search.
 - **Hotspots.** Reads recent commits to find the most-edited files (25 commits without a token, 120 with one).
 - **Filters** to hide tests, docs, config or assets.
 - **Time-lapse.** Play the repo's history and watch the city grow (8 snapshots, or 16 with a token).
@@ -45,6 +45,19 @@ Everything runs in the browser with [three.js](https://threejs.org). There is no
 - **Keyboard and screen readers.** Arrow keys move between buildings, Enter zooms in, P pins and Home shows everything. Every selection is announced.
 - **Big repos.** The import scan runs in a background worker and can be cancelled. The city only redraws when something changes, and very large cities hide tiny buildings when zoomed out.
 - **Clear errors.** Retry buttons, a live countdown when GitHub's limit is reached, an offline notice and a warning for partial file lists.
+
+### Reviewing and day-to-day work
+
+- **Local folders.** Click "Open a folder on your computer" or drag a folder onto the page. Files are read in your browser and never uploaded; `node_modules`, build output and `.gitignore`d paths are skipped.
+- **Pull request mode.** Paste a PR link (`github.com/owner/repo/pull/123`) or use the toolbar's Pull request button. Changed buildings light up by status, deleted files stay as flat red ghosts, and a review tour walks through the changes in a sensible order.
+- **What changed since your last visit.** Each repo's file list is remembered in your browser. Next time, new files, files that grew or shrank and deleted files (as ghosts) are highlighted.
+- **Ownership map.** Colours each file by whoever changed the most of it recently and outlines bus-factor folders, where one person made at least 80% of the changes.
+- **Search inside code.** Press Shift+Enter in the search box (or pick "Search inside files"). Matching files light up by number of matches; wrap the query in `/slashes/` for a regular expression.
+- **Repo weather.** Live CI status for the default branch, plus open issues drawn as sun, clouds, rain or storms over the districts they mention. Refreshes every 3 minutes.
+- **Showcase gallery.** Ready-made cities of famous repos on the landing page (`gallery/`).
+- **First-visit hints.** Three short tips, shown once.
+- **VS Code extension.** Your open workspace as a live city beside your code. See [`vscode-extension/`](vscode-extension/).
+- **Error monitoring (optional).** Paste a Sentry DSN into `config.js` to turn it on. No personal data is sent and tokens are stripped from URLs.
 
 ### Optional backend
 

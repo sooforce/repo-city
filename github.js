@@ -48,9 +48,9 @@ const FRESH_MS = 10 * 60 * 1000;
 
 // options: immutable (cache forever), fresh (reuse for 10 minutes unless force),
 // accept (Accept header), map (shrink the response before caching), text (read as text).
-export async function gh(path, { immutable = false, fresh = false, force = false, accept, map, text = false } = {}) {
+export async function gh(path, { immutable = false, fresh = false, force = false, accept, map, text = false, ver = '' } = {}) {
   const token = store.get('rc-token');
-  const key = (token ? 'a:' : 'p:') + path + '|' + (accept || '');
+  const key = (token ? 'a:' : 'p:') + path + '|' + (accept || '') + ver;
   const hit = await idb.get(key);
   if (hit && (immutable || (fresh && !force && Date.now() - hit.t < FRESH_MS))) return { data: hit.data, cached: true, t: hit.t };
 
@@ -135,24 +135,29 @@ export async function loadHistory(owner, repo, sha, onProgress) {
     const more = await gh(`/repos/${owner}/${repo}/commits?sha=${sha}&per_page=100&page=2`, { immutable: true, map: (a) => a.map((c) => c.sha) });
     shas = shas.concat(more.data).slice(0, want);
   }
-  const details = await pool(shas, 4, async (s) => (await gh(`/repos/${owner}/${repo}/commits/${s}`, { immutable: true, map: (c) => ({
+  const details = await pool(shas, 4, async (s) => (await gh(`/repos/${owner}/${repo}/commits/${s}`, { immutable: true, ver: '|2', map: (c) => ({
     date: (c.commit.committer || c.commit.author).date,
+    author: c.author && c.author.login ? c.author.login : (c.commit.author && c.commit.author.name) || 'unknown',
+    avatar: c.author && c.author.avatar_url ? c.author.avatar_url : null,
     files: (c.files || []).map((f) => [f.filename, (f.additions || 0) + (f.deletions || 0)]),
   }) })).data, onProgress);
-  const per = new Map();
+  const per = new Map(), avatars = new Map();
   let oldest = Infinity, newest = 0;
   for (const c of details) {
     const t = Date.parse(c.date);
     oldest = Math.min(oldest, t); newest = Math.max(newest, t);
+    const who = c.author || 'unknown';
+    if (c.avatar && !avatars.has(who)) avatars.set(who, c.avatar);
     for (const [path, churn] of c.files) {
-      const e = per.get(path) || { edits: 0, last: 0, churn: 0 };
+      const e = per.get(path) || { edits: 0, last: 0, churn: 0, by: new Map() };
       e.edits++; e.churn += churn; e.last = Math.max(e.last, t);
+      e.by.set(who, (e.by.get(who) || 0) + Math.max(1, churn));
       per.set(path, e);
     }
   }
   let maxEdits = 0;
   for (const e of per.values()) maxEdits = Math.max(maxEdits, e.edits);
-  return { commits: details.length, per, maxEdits, oldest, newest };
+  return { commits: details.length, per, maxEdits, oldest, newest, avatars };
 }
 
 export const snapshotCount = () => (hasToken() ? 16 : 8);

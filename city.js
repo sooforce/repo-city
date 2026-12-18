@@ -488,6 +488,13 @@ export class CityView {
     this.dirty = false;
     this.updateLod();
     this.renderer.render(this.scene, this.camera);
+    if (this.onDraw) this.onDraw();
+  }
+  // Screen position (CSS pixels) of a point in the city, or null when behind the camera.
+  project(x, y, z) {
+    const v = new THREE.Vector3(x, y, z).project(this.camera);
+    if (v.z > 1) return null;
+    return { x: (v.x + 1) / 2 * this.container.clientWidth, y: (1 - v.y) / 2 * this.container.clientHeight };
   }
   requestRender() { this.dirty = true; }
 

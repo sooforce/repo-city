@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FAQ · Repo City</title>
+<meta name="description" content="Answers to common questions about Repo City.">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%237AA2FF' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M12 2 21 7v10l-9 5-9-5V7z'/%3E%3Cpath d='M12 12 21 7M12 12v10M12 12 3 7'/%3E%3C/svg%3E">
+<script src="theme-boot.js"></script>
+<link rel="stylesheet" href="vendor/fonts/fonts.css">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "b82b4e5105e0435ea8fb6f83e4e040d9"}'></script>
+</head>
+<body class="doc-page">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="topbar">
+  <a class="brand" href="./"><svg class="ic brand-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 21 7v10l-9 5-9-5V7z"/><path d="M12 12 21 7M12 12v10M12 12 3 7"/></svg><span>Repo City</span></a>
+  <nav class="nav" aria-label="Pages"><a href="about.html">About</a><a href="faq.html" aria-current="page">FAQ</a><a href="privacy.html">Privacy</a><a href="terms.html">Terms</a><a class="btn btn-primary" href="./">Open the app</a></nav>
+</header>
+<main id="main" class="doc">
+<h1>Frequently asked questions</h1>
+<details class="faq"><summary>Is my code uploaded anywhere?</summary><p>No. For GitHub repos, your browser reads files straight from GitHub. For a local folder, files are read inside your browser and never leave your computer. The only exception is "Check dependencies": it sends package names and versions (not code) to the OSV vulnerability database.</p></details>
+<details class="faq"><summary>What do the building heights mean?</summary><p>Height grows with file size in bytes, on a gentle curve so huge files don't dwarf everything. GitHub's API doesn't report line counts, so size is the closest measure available.</p></details>
+<details class="faq"><summary>Why does it say I'm out of GitHub requests?</summary><p>Without a token, GitHub allows 60 API requests per hour from your address. Opening a repo uses about 3, and hotspots or a time-lapse use more the first time. Results are cached in your browser, so revisits are free. Add a token, or sign in if the backend is enabled, to get 5,000 an hour.</p></details>
+<details class="faq"><summary>Can I open private repositories?</summary><p>Yes, with a GitHub token that can read them. The token stays in your browser and is only sent to GitHub. You can also drag in a local folder, which needs no GitHub access at all.</p></details>
+<details class="faq"><summary>How accurate are "unused files" and "import cycles"?</summary><p>They come from reading import statements, which is fast but not perfect. Frameworks sometimes load files by name, and unusual import styles can be missed, so treat these lists as places to look, not as proof.</p></details>
+<details class="faq"><summary>Are the "risky files" really secrets?</summary><p>They are flagged by file name only, like <code>.env</code> or <code>*.key</code>. Open each one to check. If a real secret was ever committed, change it: deleting the file doesn't remove it from the git history.</p></details>
+<details class="faq"><summary>How do I add a badge to my README?</summary><p>Open your repo in Repo City, scroll the Details panel to "README badge" and click "Copy markdown".</p></details>
+<details class="faq"><summary>Is there a browser or editor extension?</summary><p>Yes. The browser extension adds a "View as city" button to GitHub pages, and the VS Code extension shows your open project as a live city. Both are in the <a href="https://github.com/sooforce/repo-city">repository</a>.</p></details>
+<details class="faq"><summary>How does "since your last visit" work?</summary><p>When you open a repo or folder, Repo City saves its file list (names and sizes only) in your browser. Next time, it compares the two and highlights new, grown, shrunk and deleted files for a few hours. Clearing your browser data resets it.</p></details>
+<details class="faq"><summary>What is the repo weather?</summary><p>A live forecast for a GitHub repo: the build status of the default branch sets the mood, and open issues that mention a district bring clouds, rain or storms over it. Bug reports count double.</p></details>
+<details class="faq"><summary>What does the ownership map show?</summary><p>Each file takes the colour of whoever changed the most lines in it during the recent commits Repo City reads. Folders where one person made at least 80% of the changes are outlined: they are at risk if that person is away.</p></details>
+<details class="faq"><summary>Does it work on phones?</summary><p>Yes. The city, panel and tours adapt to small screens, and fly mode has on-screen buttons.</p></details>
+<details class="faq"><summary>How can I report a bug or suggest a feature?</summary><p>Open an issue on <a href="https://github.com/sooforce/repo-city/issues">GitHub</a>.</p></details>
+</main>
+<footer class="footer"><a href="about.html">About</a> · <a href="faq.html">FAQ</a> · <a href="privacy.html">Privacy</a> · <a href="terms.html">Terms</a> · <a href="https://github.com/sooforce/repo-city">Source on GitHub</a> · MIT licence</footer>
+</body>
+</html>

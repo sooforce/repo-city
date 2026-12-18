@@ -1,5 +1,6 @@
 // A fake GitHub, raw file server, OSV database and Repo City backend for the tests.
 const SHA = 'c'.repeat(40);
+const PR_SHA = 'd'.repeat(40);
 export const files = { 'README.md': 4000, 'package.json': 900, 'package-lock.json': 5000, '.env': 120, '.github/workflows/ci.yml': 800 };
 for (let i = 0; i < 10; i++) files[`src/lib/util${i}.ts`] = 2000 + i * 300;
 for (let i = 0; i < 6; i++) files[`src/app/view${i}.tsx`] = 3000 + i * 500;
@@ -30,6 +31,26 @@ async function github(route, path, q) {
   const J = (o, status = 200, headers = H) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(o), headers });
   let m;
   if ((m = /^\/repos\/acme\/(storefront|empty)$/.exec(path))) return J(info(m[1]));
+  // Pull request #7: adds a file, changes one, deletes one.
+  if (path === '/repos/acme/storefront/pulls/7') return J({ number: 7, title: 'Add checkout feature', html_url: 'https://github.com/acme/storefront/pull/7', user: { login: 'alice' }, state: 'open', merged_at: null, draft: false,
+    base: { ref: 'main' }, head: { ref: 'feature/checkout', sha: PR_SHA }, changed_files: 3, additions: 120, deletions: 80 });
+  if (path === '/repos/acme/storefront/pulls/7/files') return J([
+    { filename: 'src/new/checkout.ts', status: 'added', additions: 100, deletions: 0 },
+    { filename: 'src/index.ts', status: 'modified', additions: 20, deletions: 5 },
+    { filename: 'src/old/legacy.ts', status: 'removed', additions: 0, deletions: 75 }]);
+  if (path === `/repos/acme/storefront/commits/${PR_SHA}`) return route.fulfill({ status: 200, body: PR_SHA, contentType: 'text/plain', headers: H });
+  if (path === `/repos/acme/storefront/git/trees/${PR_SHA}`) {
+    const t = { ...files, 'src/new/checkout.ts': 6000 };
+    delete t['src/old/legacy.ts'];
+    return J({ tree: Object.entries(t).map(([p, size]) => ({ path: p, type: 'blob', size })), truncated: false });
+  }
+  // Weather: CI and issues.
+  if (/^\/repos\/acme\/storefront\/commits\/main\/check-runs$/.test(path)) return J({ total_count: 2, check_runs: [{ name: 'test', status: 'completed', conclusion: 'failure' }, { name: 'lint', status: 'completed', conclusion: 'success' }] });
+  if (path === '/repos/acme/storefront/issues') return J([
+    { number: 11, title: 'Button in ui is broken', html_url: 'https://github.com/acme/storefront/issues/11', labels: [{ name: 'bug' }], body: 'Clicking does nothing.' },
+    { number: 12, title: 'api returns 500', html_url: 'https://github.com/acme/storefront/issues/12', labels: [], body: 'See packages/api/src/m1.ts' },
+    { number: 13, title: 'Docs typo', html_url: 'https://github.com/acme/storefront/issues/13', labels: [], body: '' },
+    { number: 14, title: 'A pull request', html_url: 'x', labels: [], body: '', pull_request: {} }]);
   if (path === '/repos/acme/limited') return route.fulfill({ status: 403, body: '{}', headers: { ...H, 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 1500) } });
   if (/^\/repos\/acme\/\w+\/commits\/main$/.test(path)) return route.fulfill({ status: 200, body: SHA, contentType: 'text/plain', headers: H });
   if (path.startsWith('/repos/acme/storefront/git/trees/')) return J({ tree: Object.entries(files).map(([p, size]) => ({ path: p, type: 'blob', size })), truncated: false });
@@ -41,14 +62,16 @@ async function github(route, path, q) {
   if ((m = /^\/repos\/acme\/storefront\/commits\/(\w+)$/.exec(path))) {
     const i = commits.indexOf(m[1]);
     const src = Object.keys(files).filter((p) => p.startsWith('src/'));
-    return J({ commit: { committer: { date: `2026-11-${String(30 - (i % 28)).padStart(2, '0')}T10:00:00Z` } }, files: [src[i % src.length], src[(i * 7) % src.length], 'src/lib/util1.ts'].map((filename) => ({ filename, additions: 5, deletions: 2 })) });
+    return J({ author: { login: i % 4 === 0 ? 'bob' : 'alice', avatar_url: 'https://avatars.githubusercontent.com/u/2?v=4' }, commit: { author: { name: 'x' }, committer: { date: `2026-11-${String(30 - (i % 28)).padStart(2, '0')}T10:00:00Z` } }, files: (i % 4 === 0 ? ['src/lib/util1.ts'] : [src[i % src.length], src[(i * 7) % src.length], 'src/lib/util1.ts']).map((filename) => ({ filename, additions: 5, deletions: 2 })) });
   }
   return J({}, 404);
 }
 
-export async function mockAll(page, { backend = false } = {}) {
+export async function mockAll(page, { backend = false, hints = false } = {}) {
   if (backend) await page.route('**/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: "export const WORKER_URL = 'http://localhost:4173/__worker';" }));
   await page.route(/fonts\.(googleapis|gstatic)\.com/, (r) => r.abort());
+  // First-visit hints are tested on their own; keep them out of the way elsewhere.
+  if (!hints) await page.addInitScript(() => { try { localStorage.setItem('rc-hints', '1'); } catch { /* ignore */ } });
   // Analytics beacon: answered locally so tests never send stats to Cloudflare.
   await page.route(/cloudflareinsights\.com/, (r) => r.fulfill({ status: 204, contentType: 'text/javascript', body: '' }));
   await page.route('https://api.github.com/**', (route) => {
