@@ -1,7 +1,10 @@
 import { buildTree, layoutCity, languageStats, demoEntries, formatBytes, CATEGORIES, KINDS, PLATE_H } from './layout.js';
 import { CityView, webglOK } from './city.js';
 import { store, UserError, rate, hasToken, loadRepo, loadHistory, historyDepth, loadSnapshots, snapshotCount, loadFile, treeEntries, api, getToken, idb } from './github.js';
-import { WORKER_URL } from './config.js';
+import * as config from './config.js';
+// Read settings defensively: a missing entry in config.js just switches that feature off.
+const WORKER_URL = typeof config.WORKER_URL === 'string' ? config.WORKER_URL : '';
+const CF_ANALYTICS_TOKEN = typeof config.CF_ANALYTICS_TOKEN === 'string' ? config.CF_ANALYTICS_TOKEN : '';
 import { findImports } from './deps.js';
 import { startHere, findPackages, namePackages, findAlerts, LEVELS, scanImports, scanLimit, scanTargets, folderDeps, checkDependencies, filesUsingVulnerable, riskScores, buildReport, reportHtml, osv, scanKey, buildGraph, SCANNABLE, unusedFiles, findCycles } from './analysis.js';
 
@@ -1824,6 +1827,15 @@ function bindKeyboardNav() {
     else if ((e.key === 'p' || e.key === 'P') && state.selected && state.selected.kind === 'file') { e.preventDefault(); togglePin(state.data.files[state.selected.index].path); }
   });
   cv.addEventListener('focus', () => { if (!state.selected) announce('City focused. Use the arrow keys to move between buildings, Enter to zoom in, P to pin, Home to see everything, Escape to clear.'); });
+}
+
+// ================================================================ visitor analytics (optional, cookie-free)
+if (CF_ANALYTICS_TOKEN && /^[0-9a-f]{32}$/i.test(CF_ANALYTICS_TOKEN)) {
+  const sc = document.createElement('script');
+  sc.type = 'module';
+  sc.src = 'https://static.cloudflareinsights.com/beacon.min.js';
+  sc.dataset.cfBeacon = JSON.stringify({ token: CF_ANALYTICS_TOKEN, spa: true });
+  document.head.append(sc);
 }
 
 // ================================================================ go

@@ -49,6 +49,8 @@ async function github(route, path, q) {
 export async function mockAll(page, { backend = false } = {}) {
   if (backend) await page.route('**/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: "export const WORKER_URL = 'http://localhost:4173/__worker';" }));
   await page.route(/fonts\.(googleapis|gstatic)\.com/, (r) => r.abort());
+  // Analytics beacon: answered locally so tests never send stats to Cloudflare.
+  await page.route(/cloudflareinsights\.com/, (r) => r.fulfill({ status: 204, contentType: 'text/javascript', body: '' }));
   await page.route('https://api.github.com/**', (route) => {
     const u = new URL(route.request().url());
     if (u.pathname === '/user') return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ login: 'devuser', avatar_url: 'https://avatars.githubusercontent.com/u/1?v=4' }), headers: H });
